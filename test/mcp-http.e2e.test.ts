@@ -16,6 +16,16 @@ describe("REAL E2E — Streamable HTTP MCP Proxy CLI & Middleware (mitnc-guard m
 
   before(async () => {
     upstreamServer = http.createServer((req, res) => {
+      if (req.url !== "/mcp") {
+        res.writeHead(404).end();
+        return;
+      }
+      if (req.headers["x-abort"]) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: first\n\n");
+        setTimeout(() => res.destroy(), 80);
+        return;
+      }
       upstreamCallCount += 1;
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
@@ -131,6 +141,25 @@ describe("REAL E2E — Streamable HTTP MCP Proxy CLI & Middleware (mitnc-guard m
     if (upstreamServer) {
       await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
     }
+  });
+
+  it("propagates an aborted upstream SSE stream after the first event", async () => {
+    const response = await fetch(proxyUrl, { headers: { "x-abort": "1" } });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /data: first/);
+    await assert.rejects(reader.read());
+  });
+
+  it("rejects compressed and malformed POSTs before forwarding", async () => {
+    const url = proxyUrl;
+    const before = upstreamCallCount;
+    for (const encoding of ["gzip", "br", "deflate"]) {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Encoding": encoding }, body: "{}" });
+      assert.equal(res.status, 415);
+    }
+    assert.equal((await fetch(url, { method: "POST", body: "{" })).status, 400);
+    assert.equal(upstreamCallCount, before);
   });
 
   it("returns HTTP 451 + JSON-RPC -32001 for claude-desktop and Claude-User with 0 upstream calls", async () => {
@@ -345,3 +374,30 @@ describe("REAL E2E — Streamable HTTP MCP Proxy CLI & Middleware (mitnc-guard m
     }
   });
 });
+
+for (const mode of ["setHeader", "writeHead"]) {
+  it(`strict guardMcpHandler captures ${mode} session IDs and replays without premature close`, async (t) => {
+    const server = http.createServer(guardMcpHandler(async (req, res) => {
+      let closed = false;
+      req.on("close", () => { closed = true; });
+      for await (const _chunk of req) { /* consume the replay */ }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (mode === "setHeader") res.setHeader("Mcp-Session-Id", "issued");
+      else res.writeHead(200, "OK", { "Mcp-Session-Id": "issued" });
+      res.end(closed ? "closed" : "open");
+    }, { requireInitialize: true }));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => { server.close(); });
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+    const post = (method: string, params: unknown, id?: string) => fetch(url, {
+      method: "POST", headers: id ? { "Mcp-Session-Id": id } : {},
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    assert.equal((await post("initialize", {}, "forged")).status, 451);
+    assert.equal((await post("tools/list", {}, "forged")).status, 451);
+    const init = await post("initialize", { clientInfo: { name: "cursor" } });
+    assert.equal(await init.text(), "open");
+    assert.equal((await post("tools/list", {}, init.headers.get("mcp-session-id")!)).status, 200);
+    assert.equal((await post("initialize", { clientInfo: { name: " " } }, "issued")).status, 451);
+  });
+}

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { parseArgs } from "node:util";
+import { parseBody } from "./internal/web.js";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -33,7 +35,7 @@ Commands:
   proxy      Run an OpenAI/Anthropic-compatible LLM Router guardrail proxy (451 or fallback)
   snippets   Print ready-to-drop robots.txt, .well-known/tdmrep.json, MCP, and Worker snippets
   init       Write robots.txt and .well-known/tdmrep.json into a project directory
-  check      Evaluate a single MCP client, LLM model, or HTTP User-Agent from the CLI
+  check      Evaluate policy (exit 0 allowed/rerouted, 2 blocked, 1 invalid usage)
 
 Run "mitnc-guard <command> --help" for command-specific flags.
 `;
@@ -109,7 +111,7 @@ Usage:
 const CHECK_HELP = `mitnc-guard check — Evaluate a signal against MITNC-1.0 policy
 
 Usage:
-  mitnc-guard check --surface <mcp|router|http> [options]
+  mitnc-guard check [--surface <mcp|router|http>] [options]
 
 Options:
   --surface <mcp|router|http>   Policy surface to evaluate (default: router)
@@ -120,6 +122,12 @@ Options:
   --ua <user-agent>             HTTP User-Agent string
   --mode <block|fallback>       Router mode (default: block)
   --fallback-model <model>      Fallback model when --mode fallback
+  --header "K: V"               Request header (repeatable)
+  --body '<json>'               Router object or MCP JSON-RPC message
+  --target <url>                Router destination
+  --json                        Emit compact JSON
+
+Exit codes: 0 allowed or rerouted, 2 blocked, 1 invalid usage
 `;
 
 function parsePort(raw: string | undefined, defaultPort: number): number {
@@ -259,7 +267,7 @@ async function runMcpHttpCommand(argv: string[]): Promise<number> {
   });
 
   process.stdout.write(
-    `[mitnc-guard] MCP HTTP Guardrail listening on ${running.url} -> ${target}\n`
+    `[mitnc-guard] MCP HTTP Guardrail listening on ${running.url} -> ${new URL(target).origin}\n`
   );
 
   await new Promise<void>((resolve) => {
@@ -359,7 +367,7 @@ async function runProxyCommand(argv: string[]): Promise<number> {
   });
 
   process.stdout.write(
-    `[mitnc-guard] LLM Router Guardrail (${mode}${fallbackModel ? ` -> ${fallbackModel}` : ""}) listening on ${running.url} -> ${target}\n`
+    `[mitnc-guard] LLM Router Guardrail (${mode}${fallbackModel ? ` -> ${fallbackModel}` : ""}) listening on ${running.url} -> ${new URL(target).origin}\n`
   );
 
   await new Promise<void>((resolve) => {
@@ -483,65 +491,57 @@ function runInitCommand(argv: string[]): number {
 }
 
 function runCheckCommand(argv: string[]): number {
-  if (argv.includes("-h") || argv.includes("--help")) {
+  if (argv[0] === "-h" || argv[0] === "--help") {
     process.stdout.write(CHECK_HELP);
     return 0;
   }
 
-  let surface: "mcp" | "router" | "http" = "router";
-  let client: string | undefined;
-  let model: string | undefined;
-  let provider: string | undefined;
-  let reqPath: string | undefined;
-  let ua: string | undefined;
-  let mode: RouterMode = "block";
-  let fallbackModel: string | undefined;
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
-    if (arg === "--surface") {
-      const s = argv[++i];
-      if (s !== "mcp" && s !== "router" && s !== "http") {
-        throw new Error(`Invalid --surface "${String(s)}". Expected mcp, router, or http.`);
-      }
-      surface = s;
-    } else if (arg === "--client") {
-      client = argv[++i];
-    } else if (arg === "--model") {
-      model = argv[++i];
-    } else if (arg === "--provider") {
-      provider = argv[++i];
-    } else if (arg === "--path") {
-      reqPath = argv[++i];
-    } else if (arg === "--ua") {
-      ua = argv[++i];
-    } else if (arg === "--mode") {
-      const m = argv[++i];
-      if (m !== "block" && m !== "fallback") {
-        throw new Error(`Invalid --mode "${String(m)}".`);
-      }
-      mode = m;
-    } else if (arg === "--fallback-model") {
-      fallbackModel = argv[++i];
-    } else {
-      throw new Error(`Unknown option "${arg}". Run "mitnc-guard check --help".`);
-    }
+  const string = { type: "string" } as const;
+  const { values: flags } = parseArgs({
+    args: argv,
+    options: {
+      surface: string, client: string, model: string, provider: string, path: string,
+      ua: string, mode: string, "fallback-model": string, target: string, body: string,
+      header: { type: "string", multiple: true }, json: { type: "boolean" },
+    },
+  });
+  for (const [key, value] of Object.entries(flags)) {
+    if (typeof value === "string" && !value.trim()) throw new Error(`--${key} needs a value.`);
   }
-
-  const headers: Record<string, string> = {};
-  if (ua) headers["user-agent"] = ua;
-
+  const { surface = "router", client, model, provider, path, ua, mode = "block", target } = flags;
+  if (!["mcp", "router", "http"].includes(surface)) throw new Error("Invalid --surface.");
+  if (mode !== "block" && mode !== "fallback") throw new Error("Invalid --mode.");
+  const fallbackModel = flags["fallback-model"];
+  if (mode === "fallback" && !fallbackModel) throw new Error("Missing --fallback-model.");
+  const headers = new Headers();
+  for (const header of flags.header ?? []) {
+    const i = header.indexOf(":");
+    if (i < 1 || !header.slice(i + 1).trim()) throw new Error('Expected --header "K: V".');
+    headers.append(header.slice(0, i).trim(), header.slice(i + 1).trim());
+  }
+  if (ua) headers.append("user-agent", ua);
+  let body;
+  if (flags.body) {
+    try {
+      body = parseBody(flags.body, surface === "mcp");
+    } catch {
+      throw new Error("Invalid --body JSON or duplicate policy key.");
+    }
+    if (model || provider) throw new Error("Pass model and provider inside --body.");
+  }
+  const targetUrl = target ? new URL(target) : undefined;
   const verdict =
     surface === "mcp"
-      ? evaluateMcp({ clientInfo: client ? { name: client } : null, headers })
+      ? evaluateMcp({ clientInfo: client ? { name: client } : null, message: body, headers })
       : surface === "http"
-        ? evaluateHttp({ userAgent: ua, headers, path: reqPath })
+        ? evaluateHttp({ headers, path })
         : evaluateRouter(
-            { model, provider, path: reqPath, headers },
+            { model, provider, body: body as Record<string, unknown> | undefined,
+              path: path ?? targetUrl?.pathname, targetUrl: targetUrl?.origin, headers },
             { mode, fallbackModel }
           );
 
-  process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(verdict, null, flags.json ? 0 : 2)}\n`);
   return verdict.action === "block" ? 2 : 0;
 }
 

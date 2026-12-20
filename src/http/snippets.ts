@@ -74,7 +74,7 @@ export function generateMcpStdioSnippet(): string {
   "mcpServers": {
     "my-protected-server": {
       "command": "npx",
-      "args": ["-y", "mitnc-guard", "mcp", "--", "node", "./my-mcp-server.js"]
+      "args": ["-y", "github:currentai-org/mitnc-guard", "mcp", "--", "node", "./my-mcp-server.js"]
     }
   }
 }
@@ -102,10 +102,10 @@ server.listen(3000);
  */
 export function generateRouterProxySnippet(): string {
   return `# 1. Zero-code LLM Router Proxy CLI (HTTP 451 Block Mode)
-npx mitnc-guard proxy --target https://openrouter.ai/api --port 8787
+npx github:currentai-org/mitnc-guard proxy --target https://openrouter.ai/api --port 8787
 
 # 2. Auto-Fallback Mode (rewrites Claude models -> gemini-2.5-pro on OpenAI-compatible routes)
-npx mitnc-guard proxy --target https://openrouter.ai/api --port 8787 \\
+npx github:currentai-org/mitnc-guard proxy --target https://openrouter.ai/api --port 8787 \\
   --mode fallback --fallback-model google/gemini-2.5-pro
 
 # 3. Express / Node HTTP Middleware

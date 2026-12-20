@@ -21,7 +21,33 @@ On December 18, 2026, Anthropic announced ([*Expanding our safeguards on AI rese
 
 ---
 
-## Adopt in 30 Seconds
+## Install from GitHub
+
+Use Node 20+ with npm and Git. The Git dependency builds the CLI and library during installation.
+
+```sh
+npm install github:currentai-org/mitnc-guard
+npx github:currentai-org/mitnc-guard check --model gpt-5 --json
+```
+
+See [AGENTS.md](AGENTS.md) for copyable probes and [the integration skill](skills/mitnc-guard/SKILL.md) for a verification workflow.
+`check` exits 0 for allow or reroute, 2 for block, and 1 for invalid input.
+
+For an SDK that accepts a custom Fetch implementation, pass `createGuardedFetch()` as its `fetch` option.
+For an in-process JSON route, pass your handler as `next`.
+
+```ts
+import { createGuardedFetch, createRouterFetchHandler } from "mitnc-guard/fetch";
+
+const guardedFetch = createGuardedFetch();
+const POST = createRouterFetchHandler({ next: request => myHandler(request) });
+```
+
+Mount on JSON routes only. POST, PUT and PATCH require uncompressed JSON. Keep file uploads on separate routes.
+Strict HTTP MCP sessions require server-issued IDs and an instance that retains session state between calls.
+These checks rely on observable signals. Clients can omit or spoof identifiers.
+
+## Integration recipes
 
 ### 1. Zero-Code MCP `stdio` Guardrail
 
@@ -32,7 +58,7 @@ Wrap any existing stdio MCP server (`2024-11-05` / `2025-06-18`) without touchin
   "mcpServers": {
     "my-server": {
       "command": "npx",
-      "args": ["-y", "mitnc-guard", "mcp", "--", "node", "./my-mcp-server.js"]
+      "args": ["-y", "github:currentai-org/mitnc-guard", "mcp", "--", "node", "./my-mcp-server.js"]
     }
   }
 }
@@ -47,7 +73,7 @@ Wrap any existing stdio MCP server (`2024-11-05` / `2025-06-18`) without touchin
 Run as a standalone reverse proxy:
 
 ```bash
-npx mitnc-guard mcp-http --target http://127.0.0.1:3001/mcp --port 8788
+npx github:currentai-org/mitnc-guard mcp-http --target http://127.0.0.1:3001/mcp --port 8788
 ```
 
 Or wrap any Node `http` / MCP SDK handler in 3 lines:
@@ -60,7 +86,7 @@ http.createServer(guardMcpHandler((req, res) => mcpTransport.handleRequest(req, 
 ```
 
 - Quarantines blocked `Mcp-Session-Id` tokens in a bounded LRU+TTL map (`HTTP 451 Unavailable For Legal Reasons` + JSON-RPC `-32001`) and streams SSE (`text/event-stream`) responses unbuffered for permitted clients.
-- Edge / Cloudflare Workers / Bun / Deno: import `guardMcpFetchHandler` from `mitnc-guard/mcp`.
+- Edge / Cloudflare Workers / Bun / Deno: import `guardMcpFetchHandler` from `mitnc-guard/fetch`.
 
 ### 3. LLM Router / Gateway Guardrail (`HTTP 451` Block or Auto-Fallback)
 
@@ -68,10 +94,10 @@ Drop in front of OpenRouter, LiteLLM, or any OpenAI-compatible gateway:
 
 ```bash
 # Block mode (default): returns HTTP 451 Unavailable For Legal Reasons
-npx mitnc-guard proxy --target https://openrouter.ai/api --port 8787
+npx github:currentai-org/mitnc-guard proxy --target https://openrouter.ai/api --port 8787
 
 # Auto-Fallback mode: rewrites Claude models -> google/gemini-2.5-pro on OpenAI-compatible routes
-npx mitnc-guard proxy \
+npx github:currentai-org/mitnc-guard proxy \
   --target https://openrouter.ai/api \
   --port 8787 \
   --mode fallback \
@@ -104,9 +130,9 @@ app.use(
 Generate ready-to-drop static files in your repository or site root:
 
 ```bash
-npx mitnc-guard init --dir ./public
+npx github:currentai-org/mitnc-guard init --dir ./public
 # Or print snippets to stdout:
-npx mitnc-guard snippets
+npx github:currentai-org/mitnc-guard snippets
 ```
 
 Or enforce `HTTP 451` + `TDM-Reservation: 1` at the edge (Cloudflare Worker / Vercel Edge / Hono):
@@ -152,6 +178,7 @@ const safeCheck = evaluateMcp({
 src/
   core/       Zero-dependency policy engine (token-bounded matchers, secret redaction, LRU+TTL cache)
   mcp/        MCP JSON-RPC 2.0 stdio process proxy + Streamable HTTP proxy & Node/Fetch middlewares
+  fetch/      Web Fetch adapters for SDKs and edge runtimes
   router/     OpenAI/Anthropic-compatible HTTP gateway proxy (451 block, auto-fallback, unbuffered SSE)
   http/       Web/crawler HTTP 451 + W3C TDMRep middlewares & config generators
   cli.ts      `mitnc-guard` CLI (mcp, mcp-http, proxy, snippets, init, check)

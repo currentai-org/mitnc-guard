@@ -55,12 +55,19 @@
       "types": "./dist/http/index.d.ts",
       "import": "./dist/http/index.js",
       "default": "./dist/http/index.js"
+    },
+    "./fetch": {
+      "types": "./dist/fetch/index.d.ts",
+      "import": "./dist/fetch/index.js",
+      "default": "./dist/fetch/index.js"
     }
   },
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "AGENTS.md",
+    "skills"
   ],
   "workspaces": [
     "demo"
@@ -71,10 +78,12 @@
     "build": "npm run build:lib && npm run build:demo",
     "typecheck": "tsc -p tsconfig.test.json --noEmit && npm --workspace demo run typecheck",
     "test": "npm run build:lib && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
-    "clean": "rm -rf dist dist-test demo/dist"
+    "clean": "rm -rf dist dist-test demo/dist",
+    "prepare": "npm run build:lib"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "esbuild": "^0.25.12"
   }
 }

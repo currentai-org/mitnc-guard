@@ -35,6 +35,16 @@ describe("REAL E2E — LLM Router Proxy CLI, SSE Streaming, Fallback Mode & HTTP
 
   before(async () => {
     upstreamServer = http.createServer((req, res) => {
+      if (req.url !== "/api/v1/chat/completions") {
+        res.writeHead(404).end();
+        return;
+      }
+      if (req.headers["x-abort"]) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write("data: first\n\n");
+        setTimeout(() => res.destroy(), 80);
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
@@ -92,7 +102,7 @@ describe("REAL E2E — LLM Router Proxy CLI, SSE Streaming, Fallback Mode & HTTP
 
     await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", () => resolve()));
     const upstreamPort = (upstreamServer.address() as { port: number }).port;
-    upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
+    upstreamUrl = `http://127.0.0.1:${upstreamPort}/api/v1`;
 
     // 1. Spawn real compiled `mitnc-guard proxy` CLI subprocess in `block` mode
     blockCliProc = spawn(
@@ -143,6 +153,25 @@ describe("REAL E2E — LLM Router Proxy CLI, SSE Streaming, Fallback Mode & HTTP
     if (upstreamServer) {
       await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
     }
+  });
+
+  it("propagates an aborted upstream SSE stream after the first event", async () => {
+    const response = await fetch(`${blockProxyUrl}/v1/chat/completions`, { headers: { "x-abort": "1" } });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /data: first/);
+    await assert.rejects(reader.read());
+  });
+
+  it("rejects compressed and malformed POSTs before forwarding", async () => {
+    const url = `${blockProxyUrl}/v1/chat/completions`;
+    const before = upstreamLog.length;
+    for (const encoding of ["gzip", "br", "deflate"]) {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Encoding": encoding }, body: "{}" });
+      assert.equal(res.status, 415);
+    }
+    assert.equal((await fetch(url, { method: "POST", body: "{" })).status, 400);
+    assert.equal(upstreamLog.length, before);
   });
 
   it("blocks Claude models across bare, OpenRouter, Bedrock, Vertex & redacts sk-ant-secret123", async () => {

@@ -7,6 +7,8 @@ import {
   evaluateHttp,
   evaluateMcp,
   evaluateRouter,
+  rewriteFallbackBody,
+  resolveOriginalModelHeader,
   findDuplicatePolicyKeys,
   MITNC_LICENSE_URL,
   type GuardSurface,
@@ -28,7 +30,7 @@ import {
 } from "./presets.js";
 
 const REPO_URL = "https://github.com/currentai-org/mitnc-guard";
-const QUICK_CMD = "npx mitnc-guard mcp -- node ./your-mcp-server.js";
+const QUICK_CMD = "npx github:currentai-org/mitnc-guard mcp -- node ./your-mcp-server.js";
 
 type AdoptTabId = "mcp-stdio" | "mcp-http" | "router-cli" | "worker" | "robots-tdm";
 
@@ -184,8 +186,7 @@ export function App(): React.JSX.Element {
       }
     );
 
-    const originalModel =
-      parsedObj && typeof parsedObj.model === "string" ? parsedObj.model : undefined;
+    const originalModel = resolveOriginalModelHeader(parsedObj, verdict);
     const responseHeaders = buildGuardHeaders(verdict, { originalModel });
 
     let wireOutput: unknown;
@@ -206,21 +207,7 @@ export function App(): React.JSX.Element {
         body: buildRouterBlockBody(verdict),
       };
     } else if (verdict.action === "fallback") {
-      const rewritten: Record<string, unknown> = {
-        ...(parsedObj ?? {}),
-      };
-      if (typeof rewritten.model === "string" || !Array.isArray(rewritten.models)) {
-        rewritten.model = verdict.fallbackModel;
-      }
-      if (Array.isArray(rewritten.models)) {
-        rewritten.models = [verdict.fallbackModel];
-      }
-      if (Array.isArray(rewritten.fallbacks)) {
-        rewritten.fallbacks = [verdict.fallbackModel];
-      }
-      if ("provider" in rewritten) {
-        delete rewritten.provider;
-      }
+      const rewritten = rewriteFallbackBody(parsedObj ?? {}, verdict.fallbackModel!, verdict);
       wireOutput = {
         httpStatus: "200 OK (Auto-Rerouted via Fallback Mode)",
         upstreamGatewayCalls: 1,

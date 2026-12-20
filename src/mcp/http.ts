@@ -1,79 +1,30 @@
+import { pipeline } from "node:stream";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import {
   buildGuardHeaders,
   buildMcpErrorResponse,
-  evaluateMcp,
 } from "../core/evaluate.js";
-import { BoundedTtlMap } from "../core/lru.js";
-import type { GuardVerdict, HeaderMap, PolicyOptions } from "../core/types.js";
+import { bodyError, resolveTargetUrl } from "../internal/web.js";
+import { createSessionGuard } from "./sessions.js";
+export { guardMcpFetchHandler } from "../fetch/mcp.js";
+import type { GuardVerdict } from "../core/types.js";
 import {
-  BodyTooLargeError,
+  readNodeBody,
   buildUpstreamRequestHeaders,
   createReplayableRequest,
   filterUpstreamResponseHeaders,
-  readBodyWithCap,
-  resolveTargetUrl,
 } from "../internal/http-utils.js";
 import {
   buildJsonRpcParseError,
-  buildUninitializedVerdict,
   formatJsonRpcBlockPayload,
-  messageHasInitialize,
 } from "./jsonrpc.js";
 
-export interface McpHttpGuardOptions extends PolicyOptions {
-  /**
-   * Optional upstream MCP HTTP URL (e.g., "http://127.0.0.1:3001/mcp") when operating
-   * as a standalone reverse proxy. Omit when wrapping an in-process Express/Node/Fetch handler.
-   */
-  target?: string;
-  /**
-   * Fail-closed mode: require an allowed `initialize` handshake before accepting session calls.
-   */
-  requireInitialize?: boolean;
-  /** Maximum JSON-RPC request body size in bytes (default: 4 MiB). */
-  maxBodyBytes?: number;
-  /** Maximum tracked `Mcp-Session-Id` entries in the bounded LRU cache (default: 10,000). */
-  maxTrackedSessions?: number;
-  /** Session quarantine TTL in milliseconds (default: 1 hour). */
-  sessionTtlMs?: number;
-  /** Upstream request timeout in milliseconds when `target` is set (default: 120,000 ms). */
-  upstreamTimeoutMs?: number;
-  /** Optional decision telemetry callback. */
-  onDecision?: (verdict: GuardVerdict) => void;
-}
+import type { McpHttpGuardOptions } from "../fetch/options.js";
+export type { McpHttpGuardOptions } from "../fetch/options.js";
 
 const DEFAULT_MAX_MCP_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 120_000;
-
-function extractMcpSessionId(
-  headers: IncomingMessage["headers"] | Headers,
-  url?: string
-): string | null {
-  let headerVal: string | null = null;
-  if (typeof (headers as Headers).get === "function") {
-    headerVal = (headers as Headers).get("mcp-session-id");
-  } else {
-    const raw = (headers as IncomingMessage["headers"])["mcp-session-id"];
-    headerVal = Array.isArray(raw) ? (raw[0] ?? null) : (raw ?? null);
-  }
-  if (headerVal && headerVal.trim() !== "") {
-    return headerVal.trim();
-  }
-
-  if (url) {
-    const qIdx = url.indexOf("?");
-    if (qIdx !== -1) {
-      const params = new URLSearchParams(url.slice(qIdx + 1));
-      const qp = params.get("sessionId") ?? params.get("mcp_session_id");
-      if (qp && qp.trim() !== "") {
-        return qp.trim();
-      }
-    }
-  }
-  return null;
-}
 
 function sendNodeJsonRpcBlock(
   res: ServerResponse,
@@ -109,14 +60,7 @@ export function createMcpHttpMiddleware(
 ) => Promise<void> {
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_MCP_BODY_BYTES;
   const upstreamTimeoutMs = options.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
-  const blockedSessions = new BoundedTtlMap<string, GuardVerdict>({
-    maxEntries: options.maxTrackedSessions ?? 10_000,
-    ttlMs: options.sessionTtlMs ?? 60 * 60 * 1_000,
-  });
-  const allowedSessions = new BoundedTtlMap<string, true>({
-    maxEntries: options.maxTrackedSessions ?? 10_000,
-    ttlMs: options.sessionTtlMs ?? 60 * 60 * 1_000,
-  });
+  const inspect = createSessionGuard(options);
 
   return async (
     req: IncomingMessage,
@@ -126,109 +70,28 @@ export function createMcpHttpMiddleware(
     const method = (req.method ?? "GET").toUpperCase();
     const effectiveUrl =
       (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? "/";
-    const sessionId = extractMcpSessionId(req.headers, effectiveUrl);
-
-    // Read body if POST/PUT/PATCH (or inspect pre-parsed `req.body` from Express if already parsed)
     let rawBody: Buffer = Buffer.alloc(0);
-    let parsedMessage: unknown = undefined;
-    const preParsedBody = (req as IncomingMessage & { body?: unknown }).body;
-    const hasPreParsed = preParsedBody !== undefined;
-
+    let parsedMessage: unknown;
     if (method === "POST" || method === "PUT" || method === "PATCH") {
-      if (hasPreParsed) {
-        parsedMessage = preParsedBody;
-        if (typeof preParsedBody === "string") {
-          if (Buffer.byteLength(preParsedBody, "utf8") > maxBodyBytes) {
-            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
-            res.end(JSON.stringify(buildJsonRpcParseError("Payload too large")));
-            return;
-          }
-          try {
-            parsedMessage = JSON.parse(preParsedBody);
-          } catch {
-            res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-            res.end(JSON.stringify(buildJsonRpcParseError()));
-            return;
-          }
-        }
-      } else {
-        try {
-          rawBody = await readBodyWithCap(req, maxBodyBytes);
-        } catch (err) {
-          if (err instanceof BodyTooLargeError) {
-            res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
-            res.end(JSON.stringify(buildJsonRpcParseError(err.message)));
-            return;
-          }
-          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify(buildJsonRpcParseError("Failed reading request stream")));
-          return;
-        }
-
-        if (rawBody.length > 0) {
-          const text = rawBody.toString("utf8");
-          const ct = (req.headers["content-type"] ?? "").toLowerCase();
-          try {
-            parsedMessage = JSON.parse(text);
-          } catch {
-            if (ct.includes("json")) {
-              res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
-              res.end(JSON.stringify(buildJsonRpcParseError()));
-              return;
-            }
-          }
-        }
-      }
-    }
-
-    // 1. Check if `Mcp-Session-Id` is already quarantined
-    if (sessionId) {
-      const quarantined = blockedSessions.get(sessionId);
-      if (quarantined) {
-        options.onDecision?.(quarantined);
-        sendNodeJsonRpcBlock(res, quarantined, parsedMessage);
+      try {
+        const { raw, value } = await readNodeBody(req, maxBodyBytes, true);
+        rawBody = raw;
+        parsedMessage = value;
+      } catch (err) {
+        const error = bodyError(err);
+        res.writeHead(error.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(buildJsonRpcParseError(error.message)));
         return;
       }
     }
 
-    // 2. Evaluate headers + JSON-RPC message against MITNC-1.0
-    const verdict = evaluateMcp(
-      {
-        headers: req.headers as HeaderMap,
-        message: parsedMessage,
-      },
-      {
-        allowlist: options.allowlist,
-        extraBlockPatterns: options.extraBlockPatterns,
-      }
-    );
-
+    const { verdict, remember } = inspect(req.headers, effectiveUrl, parsedMessage);
     if (!verdict.allowed) {
-      if (sessionId) {
-        blockedSessions.set(sessionId, verdict);
-      }
-      options.onDecision?.(verdict);
-      sendNodeJsonRpcBlock(res, verdict, parsedMessage);
+      sendNodeJsonRpcBlock(res, verdict, parsedMessage,
+        verdict.code === "mcp_initialize_required" ? verdict.reason : undefined);
       return;
     }
 
-    const hasInit = parsedMessage !== undefined && messageHasInitialize(parsedMessage);
-
-    // 3. Enforce optional `requireInitialize` fail-closed mode on HTTP sessions
-    if (options.requireInitialize && !hasInit) {
-      if (!sessionId || !allowedSessions.has(sessionId)) {
-        const uninitVerdict = buildUninitializedVerdict();
-        options.onDecision?.(uninitVerdict);
-        sendNodeJsonRpcBlock(res, uninitVerdict, parsedMessage, uninitVerdict.reason);
-        return;
-      }
-    }
-
-    if (hasInit && sessionId) {
-      allowedSessions.set(sessionId, true);
-    }
-
-    options.onDecision?.(verdict);
     const guardHeaders = buildGuardHeaders(verdict);
 
     // 4A. Express / Connect middleware mode (`next` callback supplied and no `target` proxy)
@@ -236,17 +99,25 @@ export function createMcpHttpMiddleware(
       for (const [hk, hv] of Object.entries(guardHeaders)) {
         res.setHeader(hk, hv);
       }
-      if (!hasPreParsed && (method === "POST" || method === "PUT" || method === "PATCH")) {
+      if (parsedMessage !== undefined) {
         const annotatedReq = req as IncomingMessage & {
           body?: unknown;
           rawBody?: Buffer;
           _body?: boolean;
         };
         annotatedReq.rawBody = rawBody;
-        if (parsedMessage !== undefined) {
-          annotatedReq.body = parsedMessage;
-          annotatedReq._body = true;
-        }
+        annotatedReq.body = parsedMessage;
+        annotatedReq._body = true;
+      }
+      if (remember) {
+        // Guard headers above put Node in progressive header mode, so writeHead
+        // merges its explicit headers into getHeader before returning.
+        const writeHead = res.writeHead;
+        res.writeHead = function (...args: unknown[]) {
+          Reflect.apply(writeHead, this, args);
+          remember(this.statusCode, this.getHeader("mcp-session-id"));
+          return this;
+        };
       }
       next();
       return;
@@ -264,11 +135,7 @@ export function createMcpHttpMiddleware(
     }
 
     const targetUrl = resolveTargetUrl(options.target, effectiveUrl);
-    const forwardBody =
-      hasPreParsed && rawBody.length === 0 && parsedMessage !== undefined
-        ? Buffer.from(JSON.stringify(parsedMessage), "utf8")
-        : rawBody;
-
+    const forwardBody = rawBody;
     const client = targetUrl.protocol === "https:" ? https : http;
     const upstreamHeaders = buildUpstreamRequestHeaders(req.headers, {
       bodyLength:
@@ -287,15 +154,7 @@ export function createMcpHttpMiddleware(
           timeout: upstreamTimeoutMs,
         },
         (upstreamRes) => {
-          // Track server-issued `Mcp-Session-Id` from allowed `initialize` responses
-          if (hasInit) {
-            const issuedSession = upstreamRes.headers["mcp-session-id"];
-            const sid = Array.isArray(issuedSession) ? issuedSession[0] : issuedSession;
-            if (sid && sid.trim()) {
-              allowedSessions.set(sid.trim(), true);
-            }
-          }
-
+          remember?.(upstreamRes.statusCode, upstreamRes.headers["mcp-session-id"]);
           const filteredHeaders = filterUpstreamResponseHeaders(upstreamRes.headers);
           res.writeHead(upstreamRes.statusCode ?? 200, {
             ...filteredHeaders,
@@ -304,23 +163,8 @@ export function createMcpHttpMiddleware(
           // Flush headers immediately so SSE streams (`text/event-stream`) never stall
           res.flushHeaders();
 
-          upstreamRes.on("data", (chunk: Buffer) => {
-            if (!res.writableEnded) {
-              res.write(chunk);
-            }
-          });
-          upstreamRes.on("end", () => {
-            if (!res.writableEnded) {
-              res.end();
-            }
-            resolve();
-          });
-          upstreamRes.on("error", () => {
-            if (!res.writableEnded) {
-              res.end();
-            }
-            resolve();
-          });
+          // pipeline pauses on backpressure and destroys the response on truncation.
+          pipeline(upstreamRes, res, () => resolve());
         }
       );
 
@@ -356,7 +200,7 @@ export function createMcpHttpMiddleware(
             })
           );
         } else if (!res.writableEnded) {
-          res.end();
+          res.destroy();
         }
         resolve();
       });
@@ -396,140 +240,6 @@ export function guardMcpHandler(
         ? createReplayableRequest(req, annotated.rawBody, annotated.body)
         : req;
     await handler(replayReq, res);
-  };
-}
-
-/**
- * Wraps any Web Fetch `(request: Request) => Response | Promise<Response>` MCP server
- * (Cloudflare Workers, Vercel Edge, Hono, Bun, Deno) with MITNC-1.0 enforcement.
- */
-export function guardMcpFetchHandler(
-  handler: (request: Request) => Response | Promise<Response>,
-  options: Omit<McpHttpGuardOptions, "target"> = {}
-): (request: Request) => Promise<Response> {
-  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_MCP_BODY_BYTES;
-  const blockedSessions = new BoundedTtlMap<string, GuardVerdict>({
-    maxEntries: options.maxTrackedSessions ?? 10_000,
-    ttlMs: options.sessionTtlMs ?? 60 * 60 * 1_000,
-  });
-  const allowedSessions = new BoundedTtlMap<string, true>({
-    maxEntries: options.maxTrackedSessions ?? 10_000,
-    ttlMs: options.sessionTtlMs ?? 60 * 60 * 1_000,
-  });
-
-  const makeBlockResponse = (
-    verdict: GuardVerdict,
-    parsedMessage: unknown,
-    customMessage?: string
-  ): Response => {
-    const payload =
-      formatJsonRpcBlockPayload(parsedMessage, verdict, customMessage) ??
-      buildMcpErrorResponse(null, verdict);
-    return new Response(JSON.stringify(payload), {
-      status: 451,
-      statusText: "Unavailable For Legal Reasons",
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        ...buildGuardHeaders(verdict),
-      },
-    });
-  };
-
-  return async (request: Request): Promise<Response> => {
-    const method = request.method.toUpperCase();
-    const sessionId = extractMcpSessionId(request.headers, request.url);
-
-    let parsedMessage: unknown = undefined;
-    if (method === "POST" || method === "PUT" || method === "PATCH") {
-      const cl = request.headers.get("content-length");
-      if (cl && Number(cl) > maxBodyBytes) {
-        return new Response(JSON.stringify(buildJsonRpcParseError("Payload too large")), {
-          status: 413,
-          headers: { "Content-Type": "application/json; charset=utf-8" },
-        });
-      }
-      const clone = request.clone();
-      const ab = await clone.arrayBuffer();
-      if (ab.byteLength > maxBodyBytes) {
-        return new Response(JSON.stringify(buildJsonRpcParseError("Payload too large")), {
-          status: 413,
-          headers: { "Content-Type": "application/json; charset=utf-8" },
-        });
-      }
-      if (ab.byteLength > 0) {
-        const text = new TextDecoder().decode(ab);
-        try {
-          parsedMessage = JSON.parse(text);
-        } catch {
-          if ((request.headers.get("content-type") ?? "").toLowerCase().includes("json")) {
-            return new Response(JSON.stringify(buildJsonRpcParseError()), {
-              status: 400,
-              headers: { "Content-Type": "application/json; charset=utf-8" },
-            });
-          }
-        }
-      }
-    }
-
-    if (sessionId) {
-      const quarantined = blockedSessions.get(sessionId);
-      if (quarantined) {
-        options.onDecision?.(quarantined);
-        return makeBlockResponse(quarantined, parsedMessage);
-      }
-    }
-
-    const verdict = evaluateMcp(
-      {
-        headers: request.headers,
-        message: parsedMessage,
-      },
-      {
-        allowlist: options.allowlist,
-        extraBlockPatterns: options.extraBlockPatterns,
-      }
-    );
-
-    if (!verdict.allowed) {
-      if (sessionId) {
-        blockedSessions.set(sessionId, verdict);
-      }
-      options.onDecision?.(verdict);
-      return makeBlockResponse(verdict, parsedMessage);
-    }
-
-    const hasInit = parsedMessage !== undefined && messageHasInitialize(parsedMessage);
-    if (options.requireInitialize && !hasInit) {
-      if (!sessionId || !allowedSessions.has(sessionId)) {
-        const uninitVerdict = buildUninitializedVerdict();
-        options.onDecision?.(uninitVerdict);
-        return makeBlockResponse(uninitVerdict, parsedMessage, uninitVerdict.reason);
-      }
-    }
-
-    if (hasInit && sessionId) {
-      allowedSessions.set(sessionId, true);
-    }
-
-    options.onDecision?.(verdict);
-    const upstreamResp = await handler(request);
-    if (hasInit) {
-      const issued = upstreamResp.headers.get("mcp-session-id");
-      if (issued && issued.trim()) {
-        allowedSessions.set(issued.trim(), true);
-      }
-    }
-
-    const outHeaders = new Headers(upstreamResp.headers);
-    for (const [hk, hv] of Object.entries(buildGuardHeaders(verdict))) {
-      outHeaders.set(hk, hv);
-    }
-    return new Response(upstreamResp.body, {
-      status: upstreamResp.status,
-      statusText: upstreamResp.statusText,
-      headers: outHeaders,
-    });
   };
 }
 

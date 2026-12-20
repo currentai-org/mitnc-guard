@@ -259,8 +259,8 @@ export function matchRouterPath(rawPath: string): PathMatch | null {
   }
   const norm = normalizeUrlPath(rawPath);
   if (
-    norm === "/v1/messages" ||
-    norm.startsWith("/v1/messages/") ||
+    norm === "/messages" ||
+    /\/v1\/messages(?:\/|$)/.test(norm) ||
     norm === "/v1/complete"
   ) {
     return { rule: "router.target.messages_path", nativeAnthropicWire: true };

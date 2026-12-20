@@ -1,0 +1,11 @@
+# mitnc-guard
+
+> Runtime MITNC-1.0 checks for MCP, JSON model requests and web crawlers.
+
+Install with npm install github:currentai-org/mitnc-guard
+Check without network traffic after install with npx mitnc-guard check --model gpt-5 --json
+
+- [Agent guide](https://mitnc-guard.vercel.app/agents.md)
+- [Integration recipes](https://github.com/currentai-org/mitnc-guard/blob/main/AGENTS.md)
+- [Reusable skill](https://github.com/currentai-org/mitnc-guard/blob/main/skills/mitnc-guard/SKILL.md)
+- [License](https://github.com/currentai-org/mitnc-guard/blob/main/LICENSE)

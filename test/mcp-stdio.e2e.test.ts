@@ -259,8 +259,9 @@ describe("REAL E2E — MCP stdio Guardrail Proxy CLI (mitnc-guard mcp)", () => {
       extraCliFlags: ["--require-initialize"],
       auditFile,
       serverScriptPath,
-      expectedResponseCount: 1,
+      expectedResponseCount: 2,
       framesToWrite: [
+        JSON.stringify({ jsonrpc: "2.0", id: 98, method: "initialize", params: {} }),
         JSON.stringify({
           jsonrpc: "2.0",
           id: 99,
@@ -270,8 +271,9 @@ describe("REAL E2E — MCP stdio Guardrail Proxy CLI (mitnc-guard mcp)", () => {
       ],
     });
 
-    assert.equal(responses.length, 1);
-    const errRes = responses[0] as { id: number; error: { code: number } };
+    assert.equal(responses.length, 2);
+    assert.equal((responses[0] as { error: { code: number } }).error.code, -32001);
+    const errRes = responses[1] as { id: number; error: { code: number } };
     assert.equal(errRes.id, 99);
     assert.equal(errRes.error.code, -32001);
     assert.equal(fs.existsSync(auditFile), false);

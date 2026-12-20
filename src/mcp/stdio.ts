@@ -7,7 +7,7 @@ import {
   buildJsonRpcParseError,
   buildUninitializedVerdict,
   formatJsonRpcBlockPayload,
-  messageHasInitialize,
+  initialization,
 } from "./jsonrpc.js";
 
 export interface McpStdioProxyOptions extends PolicyOptions {
@@ -137,7 +137,7 @@ export function startMcpStdioProxy(options: McpStdioProxyOptions): McpStdioProxy
       }
     );
 
-    const hasInit = messageHasInitialize(parsed);
+    const init = initialization(parsed);
 
     if (!verdict.allowed) {
       blockedVerdict = verdict;
@@ -149,7 +149,7 @@ export function startMcpStdioProxy(options: McpStdioProxyOptions): McpStdioProxy
       return;
     }
 
-    if (hasInit) {
+    if (init === "valid" || (init === "invalid" && !options.requireInitialize)) {
       sessionInitialized = true;
       options.onDecision?.(verdict);
       forwardLineToUpstream(line);
@@ -157,7 +157,7 @@ export function startMcpStdioProxy(options: McpStdioProxyOptions): McpStdioProxy
     }
 
     // 3. Enforce optional strict `--require-initialize` gate before any non-initialize traffic.
-    if (options.requireInitialize && !sessionInitialized) {
+    if (options.requireInitialize && (!sessionInitialized || init === "invalid")) {
       const uninitVerdict = buildUninitializedVerdict();
       options.onDecision?.(uninitVerdict);
       const errPayload = formatJsonRpcBlockPayload(

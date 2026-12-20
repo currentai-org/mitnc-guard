@@ -1,3 +1,4 @@
+import { BodyError, checkEncoding, checkSize, parseBody } from "./web.js";
 import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders } from "node:http";
 import { Readable } from "node:stream";
 
@@ -90,16 +91,6 @@ export function filterUpstreamResponseHeaders(
   return out;
 }
 
-export class BodyTooLargeError extends Error {
-  readonly statusCode = 413;
-  readonly maxBytes: number;
-  constructor(maxBytes: number) {
-    super(`Request payload exceeds maximum allowed size (${maxBytes} bytes).`);
-    this.name = "BodyTooLargeError";
-    this.maxBytes = maxBytes;
-  }
-}
-
 /**
  * Reads an IncomingMessage body up to `maxBytes`, rejecting immediately on oversized
  * `Content-Length` or streaming chunk overflow so untrusted callers cannot exhaust memory.
@@ -113,7 +104,7 @@ export async function readBodyWithCap(
     const declared = Number(contentLengthHeader);
     if (!Number.isNaN(declared) && declared > maxBytes) {
       req.resume();
-      throw new BodyTooLargeError(maxBytes);
+      throw new BodyError(413, "Payload too large.", "payload_too_large");
     }
   }
 
@@ -133,7 +124,7 @@ export async function readBodyWithCap(
         cleanup();
         // Drain remaining bytes safely without crashing socket before HTTP 413 response is sent
         req.resume();
-        reject(new BodyTooLargeError(maxBytes));
+        reject(new BodyError(413, "Payload too large.", "payload_too_large"));
         return;
       }
       chunks.push(buf);
@@ -179,7 +170,7 @@ export function createReplayableRequest(
   rawBody: Buffer,
   parsedBody?: unknown
 ): IncomingMessage {
-  const replay = Readable.from(rawBody.length > 0 ? [rawBody] : []);
+  const replay = Readable.from(rawBody.length > 0 ? [rawBody] : [], { autoDestroy: false });
   const proxyReq = Object.assign(replay, {
     headers: originalReq.headers,
     rawHeaders: originalReq.rawHeaders,
@@ -198,26 +189,13 @@ export function createReplayableRequest(
   return proxyReq as unknown as IncomingMessage;
 }
 
-/**
- * Safely joins a proxy `target` base URL with an incoming request path+query without
- * allowing open-redirect host overrides (e.g. `GET //evil.com/path` or `GET https://evil.com`).
- */
-export function resolveTargetUrl(targetBase: string, incomingUrl = "/"): URL {
-  const base = new URL(targetBase);
-  // Strip any leading scheme/authority smuggling like `//evil.com` -> `/evil.com`
-  const qIndex = incomingUrl.indexOf("?");
-  const rawPath = qIndex === -1 ? incomingUrl : incomingUrl.slice(0, qIndex);
-  const rawSearch = qIndex === -1 ? "" : incomingUrl.slice(qIndex);
-
-  const safeReqPath = `/${rawPath.replace(/^\/+/, "")}`;
-  const basePrefix = base.pathname.replace(/\/+$/, "");
-  const combinedPath =
-    safeReqPath === "/" && basePrefix !== ""
-      ? base.pathname
-      : `${basePrefix}${safeReqPath}`;
-
-  const resolved = new URL(base.toString());
-  resolved.pathname = combinedPath || "/";
-  resolved.search = rawSearch || base.search;
-  return resolved;
+export async function readNodeBody(req: IncomingMessage, limit: number, mcp: boolean) {
+  checkEncoding(req.headers["content-encoding"]);
+  const body = (req as IncomingMessage & { body?: unknown }).body;
+  const raw = body === undefined ? await readBodyWithCap(req, limit)
+    : Buffer.isBuffer(body) ? body
+    : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
+  checkSize(raw.length, limit);
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  return { raw, value: parseBody(text, mcp) };
 }

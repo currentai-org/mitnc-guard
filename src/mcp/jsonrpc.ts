@@ -5,18 +5,17 @@ import {
 } from "../core/evaluate.js";
 import type { GuardVerdict, JsonRpcErrorResponse } from "../core/types.js";
 
+export function initialization(message: unknown): "none" | "valid" | "invalid" {
+  const items = Array.isArray(message) ? message : [message];
+  const init = items.find((item) => item?.method === "initialize");
+  if (!init) return "none";
+  const name = init.params?.clientInfo?.name;
+  // A batch cannot use one initialize to authorize its sibling calls.
+  return items.length === 1 && typeof name === "string" && name.trim() ? "valid" : "invalid";
+}
+
 export function messageHasInitialize(parsed: unknown): boolean {
-  const items = Array.isArray(parsed) ? parsed : [parsed];
-  for (const item of items) {
-    if (
-      item &&
-      typeof item === "object" &&
-      (item as Record<string, unknown>).method === "initialize"
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return initialization(parsed) !== "none";
 }
 
 /**

@@ -1,4 +1,6 @@
+import { fallbackModels } from "./fallback.js";
 import {
+  extractHostname,
   isAllowlisted,
   matchAnthropicHost,
   matchExtraBlockPatterns,
@@ -226,14 +228,7 @@ export function evaluateMcp(input: McpEvalInput, options?: PolicyOptions): Guard
     }
   }
 
-  if (
-    isAllowlisted(
-      candidates.map((c) => c.value),
-      options?.allowlist
-    )
-  ) {
-    return allowVerdict("mcp", "Explicitly permitted by operator allowlist.");
-  }
+  const checked = candidates.filter(({ value }) => !isAllowlisted([value], options?.allowlist));
 
   // 1. Check API keys and `anthropic-*` headers
   const headerHit = checkAnthropicHeaderAndAuthSignals(headers, "mcp");
@@ -262,7 +257,7 @@ export function evaluateMcp(input: McpEvalInput, options?: PolicyOptions): Guard
   }
 
   // 3. Check MCP clientInfo and HTTP client headers
-  for (const item of candidates) {
+  for (const item of checked) {
     const match = matchMcpClientSignal(item.value);
     if (match) {
       return blockVerdict(
@@ -276,7 +271,7 @@ export function evaluateMcp(input: McpEvalInput, options?: PolicyOptions): Guard
   }
 
   // 3. Check custom extraBlockPatterns
-  const extraHit = matchExtraBlockPatterns(candidates, options?.extraBlockPatterns);
+  const extraHit = matchExtraBlockPatterns(checked, options?.extraBlockPatterns);
   if (extraHit) {
     return blockVerdict(
       "mcp",
@@ -326,13 +321,8 @@ function extractRouterListModels(
       if (typeof entry === "string" && entry.trim()) {
         items.push({ signal: "body.fallbacks", value: entry });
       } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        const obj = entry as Record<string, unknown>;
-        if (typeof obj.model === "string" && obj.model.trim()) {
-          items.push({ signal: "body.fallbacks", value: obj.model });
-        } else {
-          for (const k of Object.keys(obj)) {
-            items.push({ signal: "body.fallbacks", value: k });
-          }
+        for (const value of fallbackModels(entry)) {
+          items.push({ signal: "body.fallbacks", value });
         }
       }
     }
@@ -369,29 +359,6 @@ export function evaluateRouter(
         ? input.body.provider
         : undefined;
 
-  const allowCandidates: string[] = [];
-  if (rawModel) {
-    allowCandidates.push(rawModel);
-  }
-  for (const lm of listModels) {
-    allowCandidates.push(lm.value);
-  }
-  if (typeof rawProvider === "string") {
-    allowCandidates.push(rawProvider);
-  }
-
-  const allModelsAllowlisted =
-    allowCandidates.length > 0 &&
-    (rawModel ? isAllowlisted([rawModel], options?.allowlist) : true) &&
-    listModels.every((lm) => isAllowlisted([lm.value], options?.allowlist)) &&
-    (typeof rawProvider === "string"
-      ? isAllowlisted([rawProvider], options?.allowlist)
-      : true);
-
-  if (allModelsAllowlisted && (options?.allowlist?.length ?? 0) > 0) {
-    return allowVerdict("router", "Explicitly permitted by operator allowlist.");
-  }
-
   // Validate fallbackModel if fallback mode is active (never allow fallback to another Anthropic model!).
   const configuredFallback = options?.fallbackModel?.trim() || undefined;
   const fallbackIsSafeModel =
@@ -415,7 +382,7 @@ export function evaluateRouter(
         "router",
         hostMatch.rule,
         hc.signal,
-        hc.value,
+        extractHostname(hc.value),
         mode === "fallback"
           ? "Cannot auto-fallback when upstream host is Anthropic's own endpoint; blocked with HTTP 451 under MITNC-1.0."
           : "Traffic targeting Anthropic endpoints is excluded under MITNC-1.0."
@@ -439,7 +406,8 @@ export function evaluateRouter(
   }
 
   // 3. URL Path checks (`/v1/messages`, `/publishers/anthropic/...`, Bedrock `/model/anthropic.claude.../invoke`)
-  const pathMatch = input.path ? matchRouterPath(input.path) : null;
+  const targetPath = input.targetUrl?.replace(/^https?:\/\/[^/]+/i, "") ?? "";
+  const pathMatch = matchRouterPath(input.path ?? "") ?? matchRouterPath(targetPath);
   if (pathMatch) {
     return blockVerdict(
       "router",
@@ -506,57 +474,28 @@ export function evaluateRouter(
   };
 
   // 4. Model field check (primary `model` plus OpenRouter `models` & LiteLLM `fallbacks` arrays)
-  if (rawModel) {
-    if (containsAnthropicApiKey(rawModel)) {
-      return blockVerdict(
-        "router",
-        "router.auth.anthropic_key",
-        "body.model",
-        REDACTED_ANTHROPIC_KEY,
-        "Anthropic API credentials are excluded under MITNC-1.0.",
-        true
-      );
-    }
-    if (!isAllowlisted([rawModel], options?.allowlist)) {
-      const modelMatch = matchRouterModel(rawModel);
-      if (modelMatch) {
-        return resolveBlockOrFallback(
-          modelMatch.rule,
-          "body.model",
-          rawModel,
-          `Anthropic/Claude model (${redactSecrets(rawModel)}) is excluded under MITNC-1.0.`
-        );
-      }
-    }
+  const models = rawModel ? [{ signal: "body.model", value: rawModel }, ...listModels] : listModels;
+  const credential = models.find(({ value }) => containsAnthropicApiKey(value));
+  if (credential) {
+    return blockVerdict(
+      "router", "router.auth.anthropic_key", credential.signal, REDACTED_ANTHROPIC_KEY,
+      "Anthropic API credentials are excluded under MITNC-1.0.", true
+    );
   }
-
-  for (const item of listModels) {
-    if (containsAnthropicApiKey(item.value)) {
-      return blockVerdict(
-        "router",
-        "router.auth.anthropic_key",
-        item.signal,
-        REDACTED_ANTHROPIC_KEY,
-        "Anthropic API credentials are excluded under MITNC-1.0.",
-        true
+  for (const { signal, value } of models) {
+    if (isAllowlisted([value], options?.allowlist)) continue;
+    const match = matchRouterModel(value);
+    if (match) {
+      return resolveBlockOrFallback(
+        match.rule, signal, value,
+        `Anthropic/Claude model (${redactSecrets(value)}) is excluded under MITNC-1.0.`
       );
-    }
-    if (!isAllowlisted([item.value], options?.allowlist)) {
-      const listMatch = matchRouterModel(item.value);
-      if (listMatch) {
-        return resolveBlockOrFallback(
-          listMatch.rule,
-          item.signal,
-          item.value,
-          `Anthropic/Claude model (${redactSecrets(item.value)}) in ${item.signal} is excluded under MITNC-1.0.`
-        );
-      }
     }
   }
 
   // 5. Provider field check
   const providerMatch = matchRouterProvider(rawProvider);
-  if (providerMatch) {
+  if (providerMatch && !(typeof rawProvider === "string" && isAllowlisted([rawProvider], options?.allowlist))) {
     return resolveBlockOrFallback(
       providerMatch.rule,
       "body.provider",
@@ -576,20 +515,17 @@ export function evaluateRouter(
   }
 
   // 7. Custom extraBlockPatterns
-  const extraCandidates: Array<{ signal: string; value: string }> = [];
-  if (rawModel) {
-    extraCandidates.push({ signal: "body.model", value: rawModel });
-  }
-  for (const lm of listModels) {
-    extraCandidates.push(lm);
-  }
+  const extraCandidates = [...models];
   if (typeof rawProvider === "string") {
     extraCandidates.push({ signal: "body.provider", value: rawProvider });
   }
   if (input.path) {
     extraCandidates.push({ signal: "path", value: input.path });
   }
-  const extraHit = matchExtraBlockPatterns(extraCandidates, options?.extraBlockPatterns);
+  const extraHit = matchExtraBlockPatterns(
+    extraCandidates.filter(({ signal, value }) => signal === "path" || !isAllowlisted([value], options?.allowlist)),
+    options?.extraBlockPatterns
+  );
   if (extraHit) {
     return resolveBlockOrFallback(
       "router.custom.extra_block",
@@ -621,14 +557,7 @@ export function evaluateHttp(input: HttpEvalInput, options?: PolicyOptions): Gua
     }
   }
 
-  if (
-    isAllowlisted(
-      candidates.map((c) => c.value),
-      options?.allowlist
-    )
-  ) {
-    return allowVerdict("http", "Explicitly permitted by operator allowlist.");
-  }
+  const checked = candidates.filter(({ value }) => !isAllowlisted([value], options?.allowlist));
 
   const headerHit = checkAnthropicHeaderAndAuthSignals(headers, "http");
   if (headerHit) {
@@ -642,7 +571,7 @@ export function evaluateHttp(input: HttpEvalInput, options?: PolicyOptions): Gua
     );
   }
 
-  for (const item of candidates) {
+  for (const item of checked) {
     const match = matchHttpCrawler(item.value);
     if (match) {
       return blockVerdict(
@@ -655,7 +584,7 @@ export function evaluateHttp(input: HttpEvalInput, options?: PolicyOptions): Gua
     }
   }
 
-  const extraHit = matchExtraBlockPatterns(candidates, options?.extraBlockPatterns);
+  const extraHit = matchExtraBlockPatterns(checked, options?.extraBlockPatterns);
   if (extraHit) {
     return blockVerdict(
       "http",
