@@ -7,10 +7,16 @@ type FetchOptions = Omit<RouterMiddlewareOptions, "target" | "upstreamTimeoutMs"
   upstreamFetch?: typeof fetch;
 };
 
-export function createRouterFetchHandler(options: FetchOptions & (
+type RouterFetchOptions = FetchOptions & (
   | { target: string; next?: never }
   | { next: (request: Request) => Response | Promise<Response>; target?: never }
-)) {
+);
+
+export function createRouterFetchHandler(options: RouterFetchOptions) {
+  return createHandler(options, !options.next);
+}
+
+function createHandler(options: RouterFetchOptions, network: boolean) {
   return async (request: Request): Promise<Response> => {
     const { method } = request;
     const url = new URL(request.url);
@@ -50,7 +56,7 @@ export function createRouterFetchHandler(options: FetchOptions & (
       : await (options.upstreamFetch ?? fetch)(target.href, { method, headers, body: text, signal: request.signal });
     const out = new Headers(response.headers);
     // Network fetch decodes the body. In-process handlers may return compressed bytes.
-    if (!options.next) {
+    if (network) {
       for (const key of ["content-encoding", "content-length", "transfer-encoding"]) out.delete(key);
     }
     for (const [key, value] of Object.entries(guardHeaders)) out.set(key, value);
@@ -60,6 +66,6 @@ export function createRouterFetchHandler(options: FetchOptions & (
 
 export function createGuardedFetch(options: FetchOptions = {}): typeof fetch {
   const upstream = options.upstreamFetch ?? globalThis.fetch;
-  const guard = createRouterFetchHandler({ ...options, next: (request) => upstream(request) });
+  const guard = createHandler({ ...options, next: (request) => upstream(request) }, true);
   return (input, init) => guard(new Request(input, init));
 }

@@ -38,13 +38,15 @@ test("SDK fetch intercepts excluded requests locally and passes allowed bodies t
   let calls = 0;
   const guarded = createGuardedFetch({ upstreamFetch: async (input, init) => {
     calls++;
-    return new Response(await new Request(input, init).text());
+    return new Response(await new Request(input, init).text(), { headers: { "Content-Encoding": "gzip" } });
   } });
   assert.equal((await guarded(post({ model: "claude-opus-5-5" }))).status, 451);
   assert.equal((await guarded("https://api.anthropic.com")).status, 451);
   assert.equal(calls, 0);
   const body = '{"model":"gpt-5"}';
-  assert.equal(await (await guarded(url, { method: "POST", body })).text(), body);
+  const response = await guarded(url, { method: "POST", body });
+  assert.equal(response.headers.get("Content-Encoding"), null);
+  assert.equal(await response.text(), body);
   assert.equal(calls, 1);
 });
 
