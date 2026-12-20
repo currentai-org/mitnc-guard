@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import zlib from "node:zlib";
-import { createHttpGuardrail } from "../src/http/guardrail.js";
+import { createHttpFetchGuardrail, createHttpGuardrail } from "../src/http/guardrail.js";
 import {
   createRouterFetchHandler,
   createRouterMiddleware,
@@ -402,6 +402,43 @@ describe("REAL E2E — LLM Router Proxy CLI, SSE Streaming, Fallback Mode & HTTP
     } finally {
       await new Promise<void>((resolve) => gzipServer.close(() => resolve()));
     }
+
+    // 3. Verify custom extraBlockPatterns (`--block`) are also rewritten in fallback mode
+    const customFallbackHandler = createRouterFetchHandler({
+      target: upstreamUrl,
+      mode: "fallback",
+      fallbackModel: "gemini-2.5-pro",
+      extraBlockPatterns: ["deepseek-*"],
+    });
+    const customRerouteResp = await customFallbackHandler(
+      new Request("https://edge.example/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "deepseek-r1", messages: [] }),
+      })
+    );
+    assert.equal(customRerouteResp.status, 200);
+    assert.equal(customRerouteResp.headers.get("x-mitnc-guard"), "rerouted");
+    assert.equal(customRerouteResp.headers.get("x-mitnc-original-model"), "deepseek-r1");
+    assert.equal(customRerouteResp.headers.get("x-mitnc-fallback-model"), "gemini-2.5-pro");
+    const customRerouteJson = (await customRerouteResp.json()) as { model: string };
+    assert.equal(customRerouteJson.model, "gemini-2.5-pro");
+
+    // 4. Verify createHttpFetchGuardrail preserves downstream app `content-encoding: gzip` headers
+    const fetchHttpGuard = createHttpFetchGuardrail();
+    const gzBytes = zlib.gzipSync(Buffer.from("hello-compressed", "utf8"));
+    const preservedGzResp = await fetchHttpGuard(
+      new Request("https://docs.example/page", {
+        headers: { "User-Agent": "GPTBot/1.2" },
+      }),
+      () =>
+        new Response(gzBytes, {
+          status: 200,
+          headers: { "Content-Encoding": "gzip", "Content-Type": "text/plain" },
+        })
+    );
+    assert.equal(preservedGzResp.status, 200);
+    assert.equal(preservedGzResp.headers.get("content-encoding"), "gzip");
   });
 
   it("enforces HTTP 451 + TDM headers + HTML XSS escaping on web crawlers and runs snippets/init CLI", async () => {

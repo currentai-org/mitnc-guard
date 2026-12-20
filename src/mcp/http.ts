@@ -522,9 +522,6 @@ export function guardMcpFetchHandler(
     }
 
     const outHeaders = new Headers(upstreamResp.headers);
-    outHeaders.delete("content-encoding");
-    outHeaders.delete("content-length");
-    outHeaders.delete("transfer-encoding");
     for (const [hk, hv] of Object.entries(buildGuardHeaders(verdict))) {
       outHeaders.set(hk, hv);
     }

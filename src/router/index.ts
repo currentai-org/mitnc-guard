@@ -6,6 +6,8 @@ import {
   evaluateRouter,
 } from "../core/evaluate.js";
 import {
+  isAllowlisted,
+  matchExtraBlockPatterns,
   matchRouterModel,
   matchRouterProvider,
   normalizeUrlPath,
@@ -84,16 +86,56 @@ function sendOpenAiStyleError(
   res.end(buf);
 }
 
+function isModelBlockedByPolicy(
+  modelValue: string,
+  policy?: RouterPolicyOptions
+): boolean {
+  if (isAllowlisted([modelValue], policy?.allowlist)) {
+    return false;
+  }
+  if (matchRouterModel(modelValue) !== null) {
+    return true;
+  }
+  return (
+    matchExtraBlockPatterns(
+      [{ signal: "body.model", value: modelValue }],
+      policy?.extraBlockPatterns
+    ) !== null
+  );
+}
+
+function resolveOriginalModelHeader(
+  parsedObject: Record<string, unknown> | null,
+  verdict: GuardVerdict
+): string | undefined {
+  if (
+    (verdict.matchedSignal === "body.models" ||
+      verdict.matchedSignal === "body.fallbacks") &&
+    verdict.matchedValue
+  ) {
+    return verdict.matchedValue;
+  }
+  if (parsedObject && typeof parsedObject.model === "string") {
+    return parsedObject.model;
+  }
+  return undefined;
+}
+
 function rewriteFallbackBody(
   originalObj: Record<string, unknown>,
-  fallbackModel: string
+  fallbackModel: string,
+  verdict: GuardVerdict,
+  policy?: RouterPolicyOptions
 ): Record<string, unknown> {
   const rewritten: Record<string, unknown> = {
     ...originalObj,
   };
 
+  const triggeredByListOnly =
+    verdict.matchedSignal === "body.models" || verdict.matchedSignal === "body.fallbacks";
+
   if (typeof rewritten.model === "string") {
-    if (matchRouterModel(rewritten.model) !== null) {
+    if (!triggeredByListOnly || isModelBlockedByPolicy(rewritten.model, policy)) {
       rewritten.model = fallbackModel;
     }
   } else if (!Array.isArray(rewritten.models)) {
@@ -103,7 +145,7 @@ function rewriteFallbackBody(
   if (Array.isArray(rewritten.models)) {
     const cleaned: unknown[] = [];
     for (const item of rewritten.models) {
-      if (typeof item === "string" && matchRouterModel(item) !== null) {
+      if (typeof item === "string" && isModelBlockedByPolicy(item, policy)) {
         if (!cleaned.includes(fallbackModel)) {
           cleaned.push(fallbackModel);
         }
@@ -121,17 +163,17 @@ function rewriteFallbackBody(
     const cleanedFallbacks: unknown[] = [];
     for (const entry of rewritten.fallbacks) {
       if (typeof entry === "string") {
-        if (matchRouterModel(entry) === null) {
+        if (!isModelBlockedByPolicy(entry, policy)) {
           cleanedFallbacks.push(entry);
         } else if (!cleanedFallbacks.includes(fallbackModel)) {
           cleanedFallbacks.push(fallbackModel);
         }
       } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
         const obj = entry as Record<string, unknown>;
-        const isClaudeObj =
-          (typeof obj.model === "string" && matchRouterModel(obj.model) !== null) ||
-          Object.keys(obj).some((k) => matchRouterModel(k) !== null);
-        if (!isClaudeObj) {
+        const isBlockedObj =
+          (typeof obj.model === "string" && isModelBlockedByPolicy(obj.model, policy)) ||
+          Object.keys(obj).some((k) => isModelBlockedByPolicy(k, policy));
+        if (!isBlockedObj) {
           cleanedFallbacks.push(entry);
         }
       } else {
@@ -368,14 +410,11 @@ export function createRouterMiddleware(
     const isFallback = verdict.action === "fallback" && Boolean(verdict.fallbackModel);
 
     if (isFallback && parsedObject && verdict.fallbackModel) {
-      activeParsed = rewriteFallbackBody(parsedObject, verdict.fallbackModel);
+      activeParsed = rewriteFallbackBody(parsedObject, verdict.fallbackModel, verdict, options);
       forwardBody = Buffer.from(JSON.stringify(activeParsed), "utf8");
     }
 
-    const originalModel =
-      parsedObject && typeof parsedObject.model === "string" && matchRouterModel(parsedObject.model) !== null
-        ? parsedObject.model
-        : verdict.matchedValue ?? undefined;
+    const originalModel = resolveOriginalModelHeader(parsedObject, verdict);
 
     const guardHeaders = buildGuardHeaders(verdict, { originalModel });
 
@@ -656,7 +695,7 @@ export function createRouterFetchHandler(
       hasBodyMethod && rawBytes.byteLength > 0 ? rawBytes : undefined;
 
     if (isFallback && parsedObject && verdict.fallbackModel) {
-      const rewritten = rewriteFallbackBody(parsedObject, verdict.fallbackModel);
+      const rewritten = rewriteFallbackBody(parsedObject, verdict.fallbackModel, verdict, options);
       forwardBody = JSON.stringify(rewritten);
     }
 
@@ -683,10 +722,7 @@ export function createRouterFetchHandler(
       body: forwardBody,
     });
 
-    const originalModel =
-      parsedObject && typeof parsedObject.model === "string" && matchRouterModel(parsedObject.model) !== null
-        ? parsedObject.model
-        : verdict.matchedValue ?? undefined;
+    const originalModel = resolveOriginalModelHeader(parsedObject, verdict);
 
     const guardHeaders = buildGuardHeaders(verdict, { originalModel });
     const outResHeaders = new Headers(upstreamResp.headers);
