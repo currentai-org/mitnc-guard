@@ -1,0 +1,80 @@
+{
+  "name": "mitnc-guard",
+  "version": "0.1.0",
+  "description": "Executable runtime guardrail enforcing MITNC-1.0 across MCP servers, LLM routers/gateways, and HTTP endpoints.",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/currentai-org/mitnc-guard.git"
+  },
+  "homepage": "https://github.com/currentai-org/mitnc-guard#readme",
+  "bugs": {
+    "url": "https://github.com/currentai-org/mitnc-guard/issues"
+  },
+  "keywords": [
+    "mitnc",
+    "mitnc-1.0",
+    "mcp",
+    "model-context-protocol",
+    "llm-router",
+    "guardrail",
+    "gateway",
+    "proxy",
+    "http-451",
+    "tdmrep"
+  ],
+  "bin": {
+    "mitnc-guard": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js",
+      "default": "./dist/core/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "import": "./dist/mcp/index.js",
+      "default": "./dist/mcp/index.js"
+    },
+    "./router": {
+      "types": "./dist/router/index.d.ts",
+      "import": "./dist/router/index.js",
+      "default": "./dist/router/index.js"
+    },
+    "./http": {
+      "types": "./dist/http/index.d.ts",
+      "import": "./dist/http/index.js",
+      "default": "./dist/http/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "workspaces": [
+    "demo"
+  ],
+  "scripts": {
+    "build:lib": "tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs'); fs.chmodSync('dist/cli.js', 0o755);\"",
+    "build:demo": "npm --workspace demo run build",
+    "build": "npm run build:lib && npm run build:demo",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit && npm --workspace demo run typecheck",
+    "test": "npm run build:lib && tsc -p tsconfig.test.json && node --test 'dist-test/test/**/*.test.js'",
+    "clean": "rm -rf dist dist-test demo/dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

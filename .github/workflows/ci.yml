@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck library, tests, and demo
+        run: npm run typecheck
+
+      - name: Build library, CLI, and demo
+        run: npm run build
+
+      - name: Run unit and real E2E test suites
+        run: npm test
+
+      - name: Smoke-check CLI commands
+        run: |
+          node dist/cli.js --help
+          node dist/cli.js mcp --help
+          node dist/cli.js mcp-http --help
+          node dist/cli.js proxy --help
+          node dist/cli.js snippets > /dev/null

@@ -1,0 +1,596 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import {
+  evaluateHttp,
+  evaluateMcp,
+  evaluateRouter,
+  matchRouterModel,
+} from "./core/index.js";
+import type { RouterMode } from "./core/types.js";
+import {
+  generateCloudflareWorkerSnippet,
+  generateMcpHttpSnippet,
+  generateMcpStdioSnippet,
+  generateRobotsTxt,
+  generateRouterProxySnippet,
+  generateTdmRepJson,
+} from "./http/snippets.js";
+import { startMcpHttpProxyServer } from "./mcp/http.js";
+import { startMcpStdioProxy } from "./mcp/stdio.js";
+import { startRouterProxyServer } from "./router/index.js";
+
+const VERSION = "0.1.0";
+
+const ROOT_HELP = `mitnc-guard v${VERSION} — Executable runtime guardrail enforcing MITNC-1.0
+
+Usage:
+  mitnc-guard <command> [options]
+
+Commands:
+  mcp        Wrap a stdio MCP server and block Anthropic/Claude MCP clients (-32001)
+  mcp-http   Run a Streamable HTTP MCP guardrail proxy returning HTTP 451
+  proxy      Run an OpenAI/Anthropic-compatible LLM Router guardrail proxy (451 or fallback)
+  snippets   Print ready-to-drop robots.txt, .well-known/tdmrep.json, MCP, and Worker snippets
+  init       Write robots.txt and .well-known/tdmrep.json into a project directory
+  check      Evaluate a single MCP client, LLM model, or HTTP User-Agent from the CLI
+
+Run "mitnc-guard <command> --help" for command-specific flags.
+`;
+
+const MCP_HELP = `mitnc-guard mcp — Zero-code stdio MCP Guardrail Proxy
+
+Usage:
+  mitnc-guard mcp [options] -- <upstream-command> [args...]
+
+Options:
+  --require-initialize   Reject any JSON-RPC traffic arriving before an initialize handshake
+  --allow <pattern>      Allowlist a client identifier or *-wildcard (repeatable)
+  --block <pattern>      Add an extra block token or *-wildcard (repeatable)
+  --quiet                Suppress stderr decision logs
+  -h, --help             Show this help text
+
+Example:
+  mitnc-guard mcp -- node ./my-mcp-server.js
+`;
+
+const MCP_HTTP_HELP = `mitnc-guard mcp-http — Streamable HTTP MCP Guardrail Proxy
+
+Usage:
+  mitnc-guard mcp-http --target <upstream-mcp-url> [options]
+
+Options:
+  --target <url>         Upstream MCP HTTP server URL (required)
+  --port <port>          Listen port (default: 8788, use 0 for ephemeral)
+  --host <host>          Bind address (default: 127.0.0.1)
+  --require-initialize   Require an allowed initialize handshake per Mcp-Session-Id
+  --allow <pattern>      Allowlist a client identifier or *-wildcard (repeatable)
+  --block <pattern>      Add an extra block token or *-wildcard (repeatable)
+  --quiet                Suppress stderr decision logs
+  -h, --help             Show this help text
+
+Example:
+  mitnc-guard mcp-http --target http://127.0.0.1:3001/mcp --port 8788
+`;
+
+const PROXY_HELP = `mitnc-guard proxy — LLM Router / Gateway Guardrail Proxy
+
+Usage:
+  mitnc-guard proxy --target <upstream-url> [options]
+
+Options:
+  --target <url>             Upstream OpenAI-compatible router or gateway URL (required)
+  --port <port>              Listen port (default: 8787, use 0 for ephemeral)
+  --host <host>              Bind address (default: 127.0.0.1)
+  --mode <block|fallback>    "block" (HTTP 451, default) or "fallback" (auto-reroute model)
+  --fallback-model <model>   Replacement non-Anthropic model when --mode fallback is set
+  --allow <pattern>          Allowlist a model/provider pattern (repeatable)
+  --block <pattern>          Add an extra block pattern (repeatable)
+  --quiet                    Suppress stderr decision logs
+  -h, --help                 Show this help text
+
+Examples:
+  mitnc-guard proxy --target https://openrouter.ai/api --port 8787
+  mitnc-guard proxy --target https://openrouter.ai/api --port 8787 --mode fallback --fallback-model google/gemini-2.5-pro
+`;
+
+const SNIPPETS_HELP = `mitnc-guard snippets — Print ready-to-drop MITNC-1.0 enforcement configs
+
+Usage:
+  mitnc-guard snippets [--only <robots|tdmrep|cloudflare|mcp|mcp-http|router|all>]
+`;
+
+const INIT_HELP = `mitnc-guard init — Write robots.txt and .well-known/tdmrep.json
+
+Usage:
+  mitnc-guard init [--dir <directory>] [--policy-url <url>] [--dry-run] [--force]
+`;
+
+const CHECK_HELP = `mitnc-guard check — Evaluate a signal against MITNC-1.0 policy
+
+Usage:
+  mitnc-guard check --surface <mcp|router|http> [options]
+
+Options:
+  --surface <mcp|router|http>   Policy surface to evaluate (default: router)
+  --client <name>               MCP clientInfo.name (for --surface mcp)
+  --model <model>               LLM model identifier (for --surface router)
+  --provider <provider>         LLM provider identifier (for --surface router)
+  --path <path>                 HTTP path (e.g. /v1/chat/completions or /v1/messages)
+  --ua <user-agent>             HTTP User-Agent string
+  --mode <block|fallback>       Router mode (default: block)
+  --fallback-model <model>      Fallback model when --mode fallback
+`;
+
+function parsePort(raw: string | undefined, defaultPort: number): number {
+  if (raw === undefined) {
+    return defaultPort;
+  }
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`Invalid port "${raw}". Must be an integer between 0 and 65535.`);
+  }
+  return n;
+}
+
+async function runMcpCommand(argv: string[]): Promise<number> {
+  const dashDashIdx = argv.indexOf("--");
+  const flagArgs = dashDashIdx === -1 ? argv : argv.slice(0, dashDashIdx);
+  const cmdArgs = dashDashIdx === -1 ? [] : argv.slice(dashDashIdx + 1);
+
+  if (flagArgs.includes("-h") || flagArgs.includes("--help")) {
+    process.stdout.write(MCP_HELP);
+    return 0;
+  }
+
+  let requireInitialize = false;
+  let quiet = false;
+  const allowlist: string[] = [];
+  const extraBlockPatterns: string[] = [];
+
+  for (let i = 0; i < flagArgs.length; i += 1) {
+    const arg = flagArgs[i]!;
+    if (arg === "--require-initialize") {
+      requireInitialize = true;
+    } else if (arg === "--quiet") {
+      quiet = true;
+    } else if (arg === "--allow") {
+      const val = flagArgs[++i];
+      if (!val) throw new Error("--allow requires a pattern argument.");
+      allowlist.push(val);
+    } else if (arg === "--block") {
+      const val = flagArgs[++i];
+      if (!val) throw new Error("--block requires a pattern argument.");
+      extraBlockPatterns.push(val);
+    } else if (!arg.startsWith("-") && dashDashIdx === -1) {
+      // Allow omitting `--` when command starts cleanly
+      cmdArgs.push(...flagArgs.slice(i));
+      break;
+    } else {
+      throw new Error(`Unknown option "${arg}". Run "mitnc-guard mcp --help".`);
+    }
+  }
+
+  if (cmdArgs.length === 0) {
+    throw new Error(
+      'Missing upstream MCP command. Usage: mitnc-guard mcp -- <upstream-cmd> [args...]'
+    );
+  }
+
+  const [command, ...args] = cmdArgs as [string, ...string[]];
+  const handle = startMcpStdioProxy({
+    command,
+    args,
+    requireInitialize,
+    allowlist,
+    extraBlockPatterns,
+    onDecision: (verdict) => {
+      if (!quiet && !verdict.allowed) {
+        process.stderr.write(
+          `[mitnc-guard:mcp] BLOCKED (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? "unknown"} value=${verdict.matchedValue ?? ""}\n`
+        );
+      }
+    },
+  });
+
+  return handle.waitForExit();
+}
+
+async function runMcpHttpCommand(argv: string[]): Promise<number> {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(MCP_HTTP_HELP);
+    return 0;
+  }
+
+  let target: string | undefined;
+  let port = 8788;
+  let host = "127.0.0.1";
+  let requireInitialize = false;
+  let quiet = false;
+  const allowlist: string[] = [];
+  const extraBlockPatterns: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--target") {
+      target = argv[++i];
+      if (!target) throw new Error("--target requires a URL.");
+    } else if (arg === "--port") {
+      port = parsePort(argv[++i], 8788);
+    } else if (arg === "--host") {
+      host = argv[++i] ?? host;
+    } else if (arg === "--require-initialize") {
+      requireInitialize = true;
+    } else if (arg === "--quiet") {
+      quiet = true;
+    } else if (arg === "--allow") {
+      const val = argv[++i];
+      if (!val) throw new Error("--allow requires a pattern.");
+      allowlist.push(val);
+    } else if (arg === "--block") {
+      const val = argv[++i];
+      if (!val) throw new Error("--block requires a pattern.");
+      extraBlockPatterns.push(val);
+    } else {
+      throw new Error(`Unknown option "${arg}". Run "mitnc-guard mcp-http --help".`);
+    }
+  }
+
+  if (!target) {
+    throw new Error('Missing required "--target <upstream-mcp-url>" flag.');
+  }
+  // Validate URL syntax early
+  new URL(target);
+
+  const running = await startMcpHttpProxyServer({
+    target,
+    port,
+    host,
+    requireInitialize,
+    allowlist,
+    extraBlockPatterns,
+    onDecision: (verdict) => {
+      if (!quiet && !verdict.allowed) {
+        process.stderr.write(
+          `[mitnc-guard:mcp-http] 451 BLOCKED (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? ""} value=${verdict.matchedValue ?? ""}\n`
+        );
+      }
+    },
+  });
+
+  process.stdout.write(
+    `[mitnc-guard] MCP HTTP Guardrail listening on ${running.url} -> ${target}\n`
+  );
+
+  await new Promise<void>((resolve) => {
+    const shutdown = (): void => {
+      void running.close().finally(() => resolve());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+  return 0;
+}
+
+async function runProxyCommand(argv: string[]): Promise<number> {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(PROXY_HELP);
+    return 0;
+  }
+
+  let target: string | undefined;
+  let port = 8787;
+  let host = "127.0.0.1";
+  let mode: RouterMode = "block";
+  let fallbackModel: string | undefined;
+  let quiet = false;
+  const allowlist: string[] = [];
+  const extraBlockPatterns: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--target") {
+      target = argv[++i];
+      if (!target) throw new Error("--target requires a URL.");
+    } else if (arg === "--port") {
+      port = parsePort(argv[++i], 8787);
+    } else if (arg === "--host") {
+      host = argv[++i] ?? host;
+    } else if (arg === "--mode") {
+      const m = argv[++i];
+      if (m !== "block" && m !== "fallback") {
+        throw new Error(`Invalid --mode "${String(m)}". Expected "block" or "fallback".`);
+      }
+      mode = m;
+    } else if (arg === "--fallback-model") {
+      fallbackModel = argv[++i];
+      if (!fallbackModel) throw new Error("--fallback-model requires a model identifier.");
+    } else if (arg === "--quiet") {
+      quiet = true;
+    } else if (arg === "--allow") {
+      const val = argv[++i];
+      if (!val) throw new Error("--allow requires a pattern.");
+      allowlist.push(val);
+    } else if (arg === "--block") {
+      const val = argv[++i];
+      if (!val) throw new Error("--block requires a pattern.");
+      extraBlockPatterns.push(val);
+    } else {
+      throw new Error(`Unknown option "${arg}". Run "mitnc-guard proxy --help".`);
+    }
+  }
+
+  if (!target) {
+    throw new Error('Missing required "--target <upstream-url>" flag.');
+  }
+  new URL(target);
+
+  if (mode === "fallback") {
+    if (!fallbackModel) {
+      throw new Error('"--fallback-model <model>" is required when "--mode fallback" is set.');
+    }
+    if (matchRouterModel(fallbackModel) !== null) {
+      throw new Error(
+        `Fallback model "${fallbackModel}" resolves to an excluded Anthropic/Claude model.`
+      );
+    }
+  }
+
+  const running = await startRouterProxyServer({
+    target,
+    port,
+    host,
+    mode,
+    fallbackModel,
+    allowlist,
+    extraBlockPatterns,
+    onDecision: (verdict) => {
+      if (quiet) return;
+      if (verdict.action === "block") {
+        process.stderr.write(
+          `[mitnc-guard:proxy] 451 BLOCKED (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? ""} value=${verdict.matchedValue ?? ""}\n`
+        );
+      } else if (verdict.action === "fallback") {
+        process.stderr.write(
+          `[mitnc-guard:proxy] REROUTED (${verdict.rule ?? "policy"}) ${verdict.matchedValue ?? ""} -> ${verdict.fallbackModel ?? ""}\n`
+        );
+      }
+    },
+  });
+
+  process.stdout.write(
+    `[mitnc-guard] LLM Router Guardrail (${mode}${fallbackModel ? ` -> ${fallbackModel}` : ""}) listening on ${running.url} -> ${target}\n`
+  );
+
+  await new Promise<void>((resolve) => {
+    const shutdown = (): void => {
+      void running.close().finally(() => resolve());
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
+  return 0;
+}
+
+function runSnippetsCommand(argv: string[]): number {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(SNIPPETS_HELP);
+    return 0;
+  }
+
+  let only = "all";
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--only") {
+      only = argv[++i] ?? "all";
+    } else {
+      throw new Error(`Unknown option "${arg}". Run "mitnc-guard snippets --help".`);
+    }
+  }
+
+  const sections: Array<{ id: string; title: string; content: string }> = [
+    { id: "robots", title: "robots.txt", content: generateRobotsTxt() },
+    { id: "tdmrep", title: ".well-known/tdmrep.json", content: generateTdmRepJson() },
+    { id: "cloudflare", title: "Cloudflare Worker (worker.ts)", content: generateCloudflareWorkerSnippet() },
+    { id: "mcp", title: "MCP stdio Config (mcp.json)", content: generateMcpStdioSnippet() },
+    { id: "mcp-http", title: "MCP Streamable HTTP Middleware", content: generateMcpHttpSnippet() },
+    { id: "router", title: "LLM Router / Gateway Proxy", content: generateRouterProxySnippet() },
+  ];
+
+  const selected = only === "all" ? sections : sections.filter((s) => s.id === only);
+  if (selected.length === 0) {
+    throw new Error(
+      `Unknown --only target "${only}". Valid options: robots, tdmrep, cloudflare, mcp, mcp-http, router, all.`
+    );
+  }
+
+  if (selected.length === 1) {
+    process.stdout.write(selected[0]!.content);
+    return 0;
+  }
+
+  for (const sec of selected) {
+    process.stdout.write(`=== ${sec.title} ===\n${sec.content}\n`);
+  }
+  return 0;
+}
+
+function runInitCommand(argv: string[]): number {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(INIT_HELP);
+    return 0;
+  }
+
+  let targetDir = process.cwd();
+  let policyUrl: string | undefined;
+  let dryRun = false;
+  let force = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--dir") {
+      const d = argv[++i];
+      if (!d) throw new Error("--dir requires a path.");
+      targetDir = path.resolve(d);
+    } else if (arg === "--policy-url") {
+      policyUrl = argv[++i];
+      if (!policyUrl) throw new Error("--policy-url requires a URL.");
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--force") {
+      force = true;
+    } else {
+      throw new Error(`Unknown option "${arg}". Run "mitnc-guard init --help".`);
+    }
+  }
+
+  const robotsPath = path.join(targetDir, "robots.txt");
+  const tdmDir = path.join(targetDir, ".well-known");
+  const tdmPath = path.join(tdmDir, "tdmrep.json");
+
+  const robotsContent = generateRobotsTxt();
+  const tdmContent = generateTdmRepJson({ policyUrl });
+
+  if (dryRun) {
+    process.stdout.write(`[dry-run] Would write ${robotsPath}:\n${robotsContent}\n`);
+    process.stdout.write(`[dry-run] Would write ${tdmPath}:\n${tdmContent}`);
+    return 0;
+  }
+
+  fs.mkdirSync(tdmDir, { recursive: true });
+
+  if (fs.existsSync(robotsPath) && !force) {
+    const existing = fs.readFileSync(robotsPath, "utf8");
+    if (!existing.includes("ClaudeBot")) {
+      fs.appendFileSync(robotsPath, `\n${robotsContent}`, "utf8");
+      process.stdout.write(`Updated ${robotsPath} with MITNC-1.0 Anthropic crawler rules.\n`);
+    } else {
+      process.stdout.write(`Skipped ${robotsPath} (ClaudeBot rule already present).\n`);
+    }
+  } else {
+    fs.writeFileSync(robotsPath, robotsContent, "utf8");
+    process.stdout.write(`Wrote ${robotsPath}\n`);
+  }
+
+  if (fs.existsSync(tdmPath) && !force) {
+    process.stdout.write(`Skipped ${tdmPath} (already exists; pass --force to overwrite).\n`);
+  } else {
+    fs.writeFileSync(tdmPath, tdmContent, "utf8");
+    process.stdout.write(`Wrote ${tdmPath}\n`);
+  }
+
+  return 0;
+}
+
+function runCheckCommand(argv: string[]): number {
+  if (argv.includes("-h") || argv.includes("--help")) {
+    process.stdout.write(CHECK_HELP);
+    return 0;
+  }
+
+  let surface: "mcp" | "router" | "http" = "router";
+  let client: string | undefined;
+  let model: string | undefined;
+  let provider: string | undefined;
+  let reqPath: string | undefined;
+  let ua: string | undefined;
+  let mode: RouterMode = "block";
+  let fallbackModel: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--surface") {
+      const s = argv[++i];
+      if (s !== "mcp" && s !== "router" && s !== "http") {
+        throw new Error(`Invalid --surface "${String(s)}". Expected mcp, router, or http.`);
+      }
+      surface = s;
+    } else if (arg === "--client") {
+      client = argv[++i];
+    } else if (arg === "--model") {
+      model = argv[++i];
+    } else if (arg === "--provider") {
+      provider = argv[++i];
+    } else if (arg === "--path") {
+      reqPath = argv[++i];
+    } else if (arg === "--ua") {
+      ua = argv[++i];
+    } else if (arg === "--mode") {
+      const m = argv[++i];
+      if (m !== "block" && m !== "fallback") {
+        throw new Error(`Invalid --mode "${String(m)}".`);
+      }
+      mode = m;
+    } else if (arg === "--fallback-model") {
+      fallbackModel = argv[++i];
+    } else {
+      throw new Error(`Unknown option "${arg}". Run "mitnc-guard check --help".`);
+    }
+  }
+
+  const headers: Record<string, string> = {};
+  if (ua) headers["user-agent"] = ua;
+
+  const verdict =
+    surface === "mcp"
+      ? evaluateMcp({ clientInfo: client ? { name: client } : null, headers })
+      : surface === "http"
+        ? evaluateHttp({ userAgent: ua, headers, path: reqPath })
+        : evaluateRouter(
+            { model, provider, path: reqPath, headers },
+            { mode, fallbackModel }
+          );
+
+  process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`);
+  return verdict.action === "block" ? 2 : 0;
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  const sub = argv[0];
+
+  if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
+    process.stdout.write(ROOT_HELP);
+    return;
+  }
+  if (sub === "-v" || sub === "--version" || sub === "version") {
+    process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+
+  const rest = argv.slice(1);
+  let code = 0;
+
+  switch (sub) {
+    case "mcp":
+      code = await runMcpCommand(rest);
+      break;
+    case "mcp-http":
+      code = await runMcpHttpCommand(rest);
+      break;
+    case "proxy":
+      code = await runProxyCommand(rest);
+      break;
+    case "snippets":
+      code = runSnippetsCommand(rest);
+      break;
+    case "init":
+      code = runInitCommand(rest);
+      break;
+    case "check":
+      code = runCheckCommand(rest);
+      break;
+    default:
+      process.stderr.write(`Unknown command "${sub}".\n\n${ROOT_HELP}`);
+      process.exitCode = 1;
+      return;
+  }
+
+  process.exitCode = code;
+}
+
+main().catch((err: unknown) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`[mitnc-guard] Error: ${msg}\n`);
+  process.exitCode = 1;
+});
