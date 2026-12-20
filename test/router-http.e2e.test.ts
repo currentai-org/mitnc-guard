@@ -5,8 +5,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import zlib from "node:zlib";
 import { createHttpGuardrail } from "../src/http/guardrail.js";
-import { startRouterProxyServer, type RunningHttpServer } from "../src/router/index.js";
+import {
+  createRouterFetchHandler,
+  createRouterMiddleware,
+  startRouterProxyServer,
+  type RunningHttpServer,
+} from "../src/router/index.js";
 
 const CLI_PATH = path.resolve(process.cwd(), "dist/cli.js");
 
@@ -297,6 +303,105 @@ describe("REAL E2E — LLM Router Proxy CLI, SSE Streaming, Fallback Mode & HTTP
       body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 100, messages: [] }),
     });
     assert.equal(nativeResp.status, 451);
+
+    // OpenRouter `models` & LiteLLM `fallbacks` arrays are stripped of Claude models in fallback mode
+    const listResp = await fetch(`${fallbackProxy.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-5",
+        models: ["gpt-5", "anthropic/claude-sonnet-4-6"],
+        fallbacks: ["claude-opus-5-5"],
+        messages: [{ role: "user", content: "clean fallback lists" }],
+      }),
+    });
+    assert.equal(listResp.status, 200);
+    assert.equal(listResp.headers.get("x-mitnc-guard"), "rerouted");
+    const lastListUpstream = upstreamLog[upstreamLog.length - 1]!;
+    assert.deepEqual(lastListUpstream.body?.models, ["gpt-5", "gemini-2.5-pro"]);
+    assert.deepEqual(lastListUpstream.body?.fallbacks, ["gemini-2.5-pro"]);
+  });
+
+  it("handles Express stripped req.url via req.originalUrl, sets req._body, and strips gzip encoding in Fetch handler", async () => {
+    // 1. Simulate Express mounted at `/v1` stripping `req.url` to `/messages` while preserving `req.originalUrl = /v1/messages`
+    const mw = createRouterMiddleware({
+      mode: "fallback",
+      fallbackModel: "gemini-2.5-pro",
+    });
+    const expressSimServer = http.createServer((req, res) => {
+      if (req.url?.startsWith("/v1")) {
+        (req as http.IncomingMessage & { originalUrl?: string }).originalUrl = req.url;
+        req.url = req.url.slice(3) || "/";
+      }
+      void mw(req, res, () => {
+        const annotated = req as http.IncomingMessage & { _body?: boolean; body?: unknown };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ _body: annotated._body, body: annotated.body }));
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      expressSimServer.listen(0, "127.0.0.1", () => resolve())
+    );
+    const expPort = (expressSimServer.address() as { port: number }).port;
+
+    try {
+      // Must fail closed with 451 on `/v1/messages` even when Express stripped `req.url` to `/messages`
+      const msgResp = await fetch(`http://127.0.0.1:${expPort}/v1/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "claude-opus-5-5", messages: [] }),
+      });
+      assert.equal(msgResp.status, 451);
+
+      // Must set `req._body = true` on `/v1/chat/completions` so downstream body-parser won't throw 500
+      const chatResp = await fetch(`http://127.0.0.1:${expPort}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "claude-opus-5-5", messages: [] }),
+      });
+      assert.equal(chatResp.status, 200);
+      const chatJson = (await chatResp.json()) as {
+        _body: boolean;
+        body: { model: string };
+      };
+      assert.equal(chatJson._body, true);
+      assert.equal(chatJson.body.model, "gemini-2.5-pro");
+    } finally {
+      await new Promise<void>((resolve) => expressSimServer.close(() => resolve()));
+    }
+
+    // 2. Verify createRouterFetchHandler strips stale `content-encoding: gzip` after `fetch()` auto-decompresses
+    const gzipServer = http.createServer((_req, res) => {
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ ok: true, model: "gpt-5" }), "utf8"));
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "Content-Length": String(gz.length),
+      });
+      res.end(gz);
+    });
+    await new Promise<void>((resolve) => gzipServer.listen(0, "127.0.0.1", () => resolve()));
+    const gzPort = (gzipServer.address() as { port: number }).port;
+
+    try {
+      const fetchHandler = createRouterFetchHandler({
+        target: `http://127.0.0.1:${gzPort}`,
+      });
+      const outResp = await fetchHandler(
+        new Request("https://edge.example/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "gpt-5", messages: [] }),
+        })
+      );
+      assert.equal(outResp.status, 200);
+      assert.equal(outResp.headers.get("content-encoding"), null);
+      const decoded = (await outResp.json()) as { ok: boolean; model: string };
+      assert.equal(decoded.ok, true);
+    } finally {
+      await new Promise<void>((resolve) => gzipServer.close(() => resolve()));
+    }
   });
 
   it("enforces HTTP 451 + TDM headers + HTML XSS escaping on web crawlers and runs snippets/init CLI", async () => {

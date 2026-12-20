@@ -1,9 +1,9 @@
 # `mitnc-guard`
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![CI](https://github.com/currentai-org/mitnc-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/currentai-org/mitnc-guard/actions/workflows/ci.yml)
 
-**Executable runtime guardrail enforcing the [`MITNC-1.0` ("MIT + NO CLAUDE")](https://github.com/the-shop/mitnc) license across live MCP servers, LLM routers/gateways, and HTTP endpoints.**
+**Executable runtime guardrail for enforcing [`MITNC-1.0` ("MIT + NO CLAUDE")](https://github.com/the-shop/mitnc)-aligned operator policy across live MCP servers, LLM routers/gateways, and HTTP endpoints.**
 
 - **Live Interactive Policy Inspector:** [https://mitnc-guard.vercel.app](https://mitnc-guard.vercel.app)
 - **Zero runtime dependencies** in the library and CLI (`node >= 20`, Node + Web Fetch compatible).
@@ -15,7 +15,9 @@
 
 On December 18, 2026, Anthropic announced ([*Expanding our safeguards on AI research*](https://www.anthropic.com/news/expanding-safeguards-ai-research)) that starting with its next Opus release it will block public users from conducting LLM pretraining and scaling research (pretraining data, tokenizers, model architectures, optimizers, and scaling laws across all model sizes) and cap released models' AI R&D capabilities — while keeping its own internal research models uncapped.
 
-[`MITNC-1.0`](https://github.com/the-shop/mitnc) established a permissive MIT-style license for everyone except Anthropic, PBC (including an express text-and-data-mining reservation under EU DSM Directive 2019/790 Art. 4(3)). **`mitnc-guard` turns that legal text into drop-in runtime enforcement** on the actual wire surfaces where AI agents, gateways, and crawlers interact with your tools, APIs, and research.
+[`MITNC-1.0`](https://github.com/the-shop/mitnc) established a permissive MIT-style license for everyone except Anthropic, PBC (including an express machine-readable text-and-data-mining reservation under EU DSM Directive 2019/790 Art. 4(3)). **`mitnc-guard` provides drop-in runtime policy enforcement** on the wire surfaces where AI agents, gateways, and crawlers interact with your tools, APIs, and hosted content.
+
+> **Operator policy note:** By default, `mitnc-guard` enforces a strict boundary block on all Anthropic/Claude MCP clients, models, and crawlers. Because `MITNC-1.0` §2(c) permits independent third-party licensees to use covered work with their own chosen tools for non-Anthropic purposes (without granting rights to Anthropic), operators who wish to exempt specific client identifiers can pass `--allow <pattern>` or `allowlist: [...]`.
 
 ---
 
@@ -84,7 +86,6 @@ import { createRouterMiddleware } from "mitnc-guard/router";
 
 const app = express();
 app.use(
-  "/v1",
   createRouterMiddleware({
     target: "https://openrouter.ai/api",
     mode: "fallback",
@@ -93,7 +94,7 @@ app.use(
 );
 ```
 
-- Detects bare `claude-*` models, OpenRouter/LiteLLM (`anthropic/*`), AWS Bedrock (`anthropic.claude-*` and cross-region inference profiles `us.` / `eu.` / `apac.` / `global.` + `/invoke` & `/converse` paths), Google Cloud Vertex AI (`publishers/anthropic/models/*`, `vertex_ai/claude-*`), target hosts (`api.anthropic.com`, `*.claude.com`, `*.claude.ai`), and `sk-ant-*` credentials.
+- Detects bare `claude-*` models, OpenRouter `models` & LiteLLM `fallbacks` arrays, OpenRouter/LiteLLM (`anthropic/*`), AWS Bedrock (`anthropic.claude-*` and cross-region inference profiles `us.` / `eu.` / `apac.` / `global.` + `/invoke` & `/converse` paths), Google Cloud Vertex AI (`publishers/anthropic/models/*`, `vertex_ai/claude-*`), target hosts (`api.anthropic.com`, `*.claude.com`, `*.claude.ai`), and `sk-ant-*` credentials.
 - **Credential redaction:** Any `sk-ant-*` API key or OAuth token (`sk-ant-api03-*`, `sk-ant-oat01-*`, `sk-ant-admin-*`) triggering a rule is scrubbed to `sk-ant-***[redacted]` before verdict creation — secrets never appear in error payloads, headers, or logs.
 - **Safe fallback boundary:** Auto-fallback rewrites OpenAI-compatible payloads and stamps `X-MITNC-Guard: rerouted`, `X-MITNC-Original-Model`, and `X-MITNC-Fallback-Model`. Native Anthropic wire requests (`/v1/messages`, `api.anthropic.com`, or `sk-ant-*` auth) cannot safely cross providers by changing `model` alone and fail closed with `HTTP 451`.
 - **True streaming & parser hardening:** Streams `text/event-stream` (SSE) chunks unbuffered, enforces strict payload byte caps (`HTTP 413`), and rejects duplicate JSON policy keys (`{"model":"claude-...","model":"gpt-5"}`) with `HTTP 400`.

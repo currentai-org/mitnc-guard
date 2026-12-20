@@ -123,7 +123,7 @@ export function normalizeHeaders(headers?: HeaderMap): Map<string, string[]> {
  */
 export function findDuplicatePolicyKeys(
   rawJson: string,
-  watchedKeys: ReadonlySet<string> = new Set(["model", "provider"])
+  watchedKeys: ReadonlySet<string> = new Set(["model", "models", "fallbacks", "provider"])
 ): string[] {
   const seen = new Set<string>();
   const duplicates = new Set<string>();

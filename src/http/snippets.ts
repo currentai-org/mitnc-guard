@@ -35,7 +35,7 @@ export function generateRobotsTxt(): string {
 
 /**
  * Generates a W3C TDM Reservation Protocol (`/.well-known/tdmrep.json`) document
- * (JSON array per W3C TDMRep specification, satisfying EU DSM Directive 2019/790 Art. 4(3)).
+ * (JSON array per W3C TDMRep specification, signaling a machine-readable reservation under EU DSM Directive 2019/790 Art. 4(3)).
  */
 export function generateTdmRepJson(options?: TdmRepOptions): string {
   const rules = [
@@ -113,7 +113,7 @@ import express from "express";
 import { createRouterMiddleware } from "mitnc-guard/router";
 
 const app = express();
-app.use("/v1", createRouterMiddleware({
+app.use(createRouterMiddleware({
   target: "https://openrouter.ai/api",
   mode: "fallback",
   fallbackModel: "google/gemini-2.5-pro",

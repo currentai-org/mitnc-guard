@@ -124,7 +124,9 @@ export function createMcpHttpMiddleware(
     next?: (err?: unknown) => void
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
-    const sessionId = extractMcpSessionId(req.headers, req.url);
+    const effectiveUrl =
+      (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? "/";
+    const sessionId = extractMcpSessionId(req.headers, effectiveUrl);
 
     // Read body if POST/PUT/PATCH (or inspect pre-parsed `req.body` from Express if already parsed)
     let rawBody: Buffer = Buffer.alloc(0);
@@ -235,9 +237,15 @@ export function createMcpHttpMiddleware(
         res.setHeader(hk, hv);
       }
       if (!hasPreParsed && (method === "POST" || method === "PUT" || method === "PATCH")) {
-        (req as IncomingMessage & { body?: unknown; rawBody?: Buffer }).rawBody = rawBody;
+        const annotatedReq = req as IncomingMessage & {
+          body?: unknown;
+          rawBody?: Buffer;
+          _body?: boolean;
+        };
+        annotatedReq.rawBody = rawBody;
         if (parsedMessage !== undefined) {
-          (req as IncomingMessage & { body?: unknown }).body = parsedMessage;
+          annotatedReq.body = parsedMessage;
+          annotatedReq._body = true;
         }
       }
       next();
@@ -255,7 +263,7 @@ export function createMcpHttpMiddleware(
       return;
     }
 
-    const targetUrl = resolveTargetUrl(options.target, req.url ?? "/");
+    const targetUrl = resolveTargetUrl(options.target, effectiveUrl);
     const forwardBody =
       hasPreParsed && rawBody.length === 0 && parsedMessage !== undefined
         ? Buffer.from(JSON.stringify(parsedMessage), "utf8")
@@ -329,8 +337,9 @@ export function createMcpHttpMiddleware(
 
       upstreamReq.on("error", (err) => {
         res.off("close", onClientClose);
+        const isTimeout = err.message.toLowerCase().includes("timed out");
         if (!res.headersSent) {
-          res.writeHead(502, {
+          res.writeHead(isTimeout ? 504 : 502, {
             "Content-Type": "application/json; charset=utf-8",
             ...guardHeaders,
           });
@@ -340,7 +349,9 @@ export function createMcpHttpMiddleware(
               id: null,
               error: {
                 code: -32603,
-                message: `Upstream MCP transport error: ${err.message}`,
+                message: isTimeout
+                  ? "Upstream MCP server timed out."
+                  : "Failed connecting to upstream MCP server.",
               },
             })
           );
@@ -511,6 +522,9 @@ export function guardMcpFetchHandler(
     }
 
     const outHeaders = new Headers(upstreamResp.headers);
+    outHeaders.delete("content-encoding");
+    outHeaders.delete("content-length");
+    outHeaders.delete("transfer-encoding");
     for (const [hk, hv] of Object.entries(buildGuardHeaders(verdict))) {
       outHeaders.set(hk, hv);
     }

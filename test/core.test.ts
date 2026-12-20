@@ -301,18 +301,65 @@ describe("Core Policy Engine — LLM Router Surface (evaluateRouter)", () => {
     assert.equal(anthropicHost.action, "block");
     assert.equal(anthropicHost.statusCode, 451);
 
-    // Unsafe: sk-ant-* API key
+    // Unsafe: sk-ant-* API key (even when anthropic-version header appears BEFORE authorization!)
     const anthropicKey = evaluateRouter(
       {
         body: { model: "claude-opus-5-5" },
         path: "/v1/chat/completions",
-        headers: { "x-api-key": "sk-ant-api03-hiddenSecret999" },
+        headers: {
+          "anthropic-version": "2023-06-01",
+          authorization: "Bearer sk-ant-api03-hiddenSecret999",
+        },
       },
       { mode: "fallback", fallbackModel: "gemini-2.5-pro" }
     );
     assert.equal(anthropicKey.action, "block");
     assert.equal(anthropicKey.statusCode, 451);
+    assert.equal(anthropicKey.rule, "router.auth.anthropic_key");
     assert.equal(JSON.stringify(anthropicKey).includes("hiddenSecret999"), false);
+  });
+
+  it("blocks or rewrites OpenRouter body.models and LiteLLM body.fallbacks arrays", () => {
+    const modelsBypassAttempt = evaluateRouter({
+      body: {
+        model: "openai/gpt-5",
+        models: ["openai/gpt-5", "anthropic/claude-sonnet-4-6"],
+      },
+      path: "/v1/chat/completions",
+    });
+    assert.equal(modelsBypassAttempt.allowed, false);
+    assert.equal(modelsBypassAttempt.action, "block");
+    assert.equal(modelsBypassAttempt.matchedSignal, "body.models");
+
+    const modelsOnlyBlocked = evaluateRouter({
+      body: {
+        models: ["anthropic/claude-opus-4-6"],
+      },
+      path: "/v1/chat/completions",
+    });
+    assert.equal(modelsOnlyBlocked.allowed, false);
+
+    const litellmFallbacksBlocked = evaluateRouter({
+      body: {
+        model: "gpt-5",
+        fallbacks: ["claude-sonnet-4-6"],
+      },
+      path: "/v1/chat/completions",
+    });
+    assert.equal(litellmFallbacksBlocked.allowed, false);
+    assert.equal(litellmFallbacksBlocked.matchedSignal, "body.fallbacks");
+
+    const modelsFallbackMode = evaluateRouter(
+      {
+        body: {
+          models: ["anthropic/claude-sonnet-4-6"],
+        },
+        path: "/v1/chat/completions",
+      },
+      { mode: "fallback", fallbackModel: "google/gemini-2.5-pro" }
+    );
+    assert.equal(modelsFallbackMode.action, "fallback");
+    assert.equal(modelsFallbackMode.fallbackModel, "google/gemini-2.5-pro");
   });
 });
 

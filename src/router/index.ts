@@ -5,7 +5,11 @@ import {
   buildRouterBlockBody,
   evaluateRouter,
 } from "../core/evaluate.js";
-import { matchRouterProvider, normalizeUrlPath } from "../core/matchers.js";
+import {
+  matchRouterModel,
+  matchRouterProvider,
+  normalizeUrlPath,
+} from "../core/matchers.js";
 import { findDuplicatePolicyKeys } from "../core/redact.js";
 import type { GuardVerdict, HeaderMap, RouterPolicyOptions } from "../core/types.js";
 import {
@@ -86,8 +90,56 @@ function rewriteFallbackBody(
 ): Record<string, unknown> {
   const rewritten: Record<string, unknown> = {
     ...originalObj,
-    model: fallbackModel,
   };
+
+  if (typeof rewritten.model === "string") {
+    if (matchRouterModel(rewritten.model) !== null) {
+      rewritten.model = fallbackModel;
+    }
+  } else if (!Array.isArray(rewritten.models)) {
+    rewritten.model = fallbackModel;
+  }
+
+  if (Array.isArray(rewritten.models)) {
+    const cleaned: unknown[] = [];
+    for (const item of rewritten.models) {
+      if (typeof item === "string" && matchRouterModel(item) !== null) {
+        if (!cleaned.includes(fallbackModel)) {
+          cleaned.push(fallbackModel);
+        }
+      } else {
+        if (typeof item === "string" && item === fallbackModel && cleaned.includes(fallbackModel)) {
+          continue;
+        }
+        cleaned.push(item);
+      }
+    }
+    rewritten.models = cleaned.length > 0 ? cleaned : [fallbackModel];
+  }
+
+  if (Array.isArray(rewritten.fallbacks)) {
+    const cleanedFallbacks: unknown[] = [];
+    for (const entry of rewritten.fallbacks) {
+      if (typeof entry === "string") {
+        if (matchRouterModel(entry) === null) {
+          cleanedFallbacks.push(entry);
+        } else if (!cleanedFallbacks.includes(fallbackModel)) {
+          cleanedFallbacks.push(fallbackModel);
+        }
+      } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const obj = entry as Record<string, unknown>;
+        const isClaudeObj =
+          (typeof obj.model === "string" && matchRouterModel(obj.model) !== null) ||
+          Object.keys(obj).some((k) => matchRouterModel(k) !== null);
+        if (!isClaudeObj) {
+          cleanedFallbacks.push(entry);
+        }
+      } else {
+        cleanedFallbacks.push(entry);
+      }
+    }
+    rewritten.fallbacks = cleanedFallbacks;
+  }
 
   if ("provider" in rewritten && matchRouterProvider(rewritten.provider) !== null) {
     if (typeof rewritten.provider === "string" || Array.isArray(rewritten.provider)) {
@@ -150,6 +202,8 @@ export function createRouterMiddleware(
     next?: (err?: unknown) => void
   ): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
+    const effectiveUrl =
+      (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? "/";
     const hasBodyMethod = method === "POST" || method === "PUT" || method === "PATCH";
     const preParsed = (req as IncomingMessage & { body?: unknown }).body;
     const hasPreParsed = preParsed !== undefined;
@@ -254,7 +308,7 @@ export function createRouterMiddleware(
             const p = JSON.parse(rawText) as unknown;
             if (p && typeof p === "object" && !Array.isArray(p)) {
               parsedObject = p as Record<string, unknown>;
-            } else if (isLikelyJsonInferenceRequest(ct, req.url)) {
+            } else if (isLikelyJsonInferenceRequest(ct, effectiveUrl)) {
               sendOpenAiStyleError(res, 400, "Bad Request", {
                 error: {
                   message: "Expected a JSON object body for LLM request.",
@@ -265,7 +319,7 @@ export function createRouterMiddleware(
               return;
             }
           } catch {
-            if (isLikelyJsonInferenceRequest(ct, req.url)) {
+            if (isLikelyJsonInferenceRequest(ct, effectiveUrl)) {
               sendOpenAiStyleError(res, 400, "Bad Request", {
                 error: {
                   message: "Malformed JSON request body.",
@@ -280,13 +334,10 @@ export function createRouterMiddleware(
       }
     }
 
-    const originalModel =
-      parsedObject && typeof parsedObject.model === "string" ? parsedObject.model : undefined;
-
     const verdict = evaluateRouter(
       {
         body: parsedObject,
-        path: req.url ?? "/",
+        path: effectiveUrl,
         targetUrl: options.target ?? null,
         headers: req.headers as HeaderMap,
         method,
@@ -321,6 +372,11 @@ export function createRouterMiddleware(
       forwardBody = Buffer.from(JSON.stringify(activeParsed), "utf8");
     }
 
+    const originalModel =
+      parsedObject && typeof parsedObject.model === "string" && matchRouterModel(parsedObject.model) !== null
+        ? parsedObject.model
+        : verdict.matchedValue ?? undefined;
+
     const guardHeaders = buildGuardHeaders(verdict, { originalModel });
 
     // In-process Express / Connect middleware mode
@@ -337,9 +393,15 @@ export function createRouterMiddleware(
         }
       }
       if (hasBodyMethod) {
-        (req as IncomingMessage & { body?: unknown; rawBody?: Buffer }).rawBody = forwardBody;
+        const annotatedReq = req as IncomingMessage & {
+          body?: unknown;
+          rawBody?: Buffer;
+          _body?: boolean;
+        };
+        annotatedReq.rawBody = forwardBody;
         if (activeParsed !== null) {
-          (req as IncomingMessage & { body?: unknown }).body = activeParsed;
+          annotatedReq.body = activeParsed;
+          annotatedReq._body = true;
         }
         req.headers["content-length"] = String(forwardBody.length);
       }
@@ -358,7 +420,7 @@ export function createRouterMiddleware(
       return;
     }
 
-    const targetUrl = resolveTargetUrl(options.target, req.url ?? "/");
+    const targetUrl = resolveTargetUrl(options.target, effectiveUrl);
     const client = targetUrl.protocol === "https:" ? https : http;
     const upstreamHeaders = buildUpstreamRequestHeaders(req.headers, {
       stripAnthropicHeaders: isFallback,
@@ -552,9 +614,6 @@ export function createRouterFetchHandler(
       }
     }
 
-    const originalModel =
-      parsedObject && typeof parsedObject.model === "string" ? parsedObject.model : undefined;
-
     const verdict = evaluateRouter(
       {
         body: parsedObject,
@@ -624,8 +683,18 @@ export function createRouterFetchHandler(
       body: forwardBody,
     });
 
+    const originalModel =
+      parsedObject && typeof parsedObject.model === "string" && matchRouterModel(parsedObject.model) !== null
+        ? parsedObject.model
+        : verdict.matchedValue ?? undefined;
+
     const guardHeaders = buildGuardHeaders(verdict, { originalModel });
     const outResHeaders = new Headers(upstreamResp.headers);
+    // `fetch()` automatically decompresses upstream bodies while preserving encoding headers;
+    // strip content-encoding/content-length/transfer-encoding so callers don't fail decoding.
+    outResHeaders.delete("content-encoding");
+    outResHeaders.delete("content-length");
+    outResHeaders.delete("transfer-encoding");
     for (const [hk, hv] of Object.entries(guardHeaders)) {
       outResHeaders.set(hk, hv);
     }

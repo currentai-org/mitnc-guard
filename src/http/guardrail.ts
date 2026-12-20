@@ -63,10 +63,12 @@ export function createHttpGuardrail(
     res: ServerResponse,
     next?: (err?: unknown) => void
   ): void => {
+    const effectiveUrl =
+      (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? "/";
     const verdict = evaluateHttp(
       {
         headers: req.headers as HeaderMap,
-        path: req.url ?? "/",
+        path: effectiveUrl,
       },
       {
         allowlist: options.allowlist,
@@ -186,6 +188,9 @@ export function createHttpFetchGuardrail(
 
     const downstream = await next();
     const outHeaders = new Headers(downstream.headers);
+    outHeaders.delete("content-encoding");
+    outHeaders.delete("content-length");
+    outHeaders.delete("transfer-encoding");
     for (const [hk, hv] of Object.entries(buildGuardHeaders(verdict))) {
       outHeaders.set(hk, hv);
     }

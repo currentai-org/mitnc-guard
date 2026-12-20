@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import http from "node:http";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { guardMcpHandler } from "../src/mcp/http.js";
+import { createMcpHttpMiddleware, guardMcpHandler } from "../src/mcp/http.js";
 
 const CLI_PATH = path.resolve(process.cwd(), "dist/cli.js");
 
@@ -315,6 +315,33 @@ describe("REAL E2E — Streamable HTTP MCP Proxy CLI & Middleware (mitnc-guard m
       assert.equal(json.result.ok, true);
     } finally {
       await new Promise<void>((resolve) => wrapped.close(() => resolve()));
+    }
+  });
+
+  it("does not leak internal upstream IP/port in 502 error payload and sets req._body in middleware mode", async () => {
+    const deadServer = http.createServer(
+      createMcpHttpMiddleware({ target: "http://127.0.0.1:1/mcp" })
+    );
+    await new Promise<void>((resolve) => deadServer.listen(0, "127.0.0.1", () => resolve()));
+    const port = (deadServer.address() as { port: number }).port;
+
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { clientInfo: { name: "codex-cli", version: "1.0" } },
+        }),
+      });
+      assert.equal(resp.status, 502);
+      const text = await resp.text();
+      assert.equal(text.includes("127.0.0.1:1"), false);
+      assert.equal(text.includes("ECONNREFUSED"), false);
+    } finally {
+      await new Promise<void>((resolve) => deadServer.close(() => resolve()));
     }
   });
 });

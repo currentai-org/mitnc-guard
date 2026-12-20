@@ -29,7 +29,7 @@ import type {
 } from "./types.js";
 
 export const MITNC_LICENSE_ID = "MITNC-1.0" as const;
-export const MITNC_LICENSE_URL = "https://github.com/the-shop/mitnc/blob/main/LICENSE";
+export const MITNC_LICENSE_URL = "https://github.com/currentai-org/mitnc-guard/blob/main/LICENSE";
 export const MCP_BLOCK_ERROR_CODE = -32001;
 export const MCP_BLOCK_ERROR_MESSAGE =
   "Blocked by MITNC-1.0 guardrail: Anthropic/Claude clients are excluded";
@@ -87,8 +87,10 @@ function checkAnthropicHeaderAndAuthSignals(
   isSecretKey: boolean;
   isAnthropicHeader: boolean;
 } | null {
+  // Pass 1: Scan ALL headers for Anthropic API keys / credentials first so header order
+  // (e.g. `anthropic-version` arriving before `authorization: Bearer sk-ant-...`) can
+  // never downgrade a secret key block into a rewritable protocol-header hit.
   for (const [key, values] of headers.entries()) {
-    // Explicit Anthropic API key headers must always have values redacted completely.
     if (key === "anthropic-api-key" || key === "x-anthropic-api-key") {
       return {
         rule: `${surface}.auth.anthropic_header_key`,
@@ -99,7 +101,6 @@ function checkAnthropicHeaderAndAuthSignals(
       };
     }
 
-    // Any header containing an `sk-ant-*` credential token.
     for (const val of values) {
       if (containsAnthropicApiKey(val)) {
         return {
@@ -111,8 +112,10 @@ function checkAnthropicHeaderAndAuthSignals(
         };
       }
     }
+  }
 
-    // Anthropic protocol headers (`anthropic-version`, `anthropic-beta`, etc.)
+  // Pass 2: Scan for Anthropic protocol headers (`anthropic-version`, `anthropic-beta`, etc.)
+  for (const [key, values] of headers.entries()) {
     if (key.startsWith("anthropic-") || key.startsWith("x-anthropic-")) {
       return {
         rule: `${surface}.header.anthropic`,
@@ -302,6 +305,42 @@ function isOpenAiCompatibleFallbackPath(rawPath?: string | null): boolean {
   return true;
 }
 
+function extractRouterListModels(
+  body?: Record<string, unknown> | null
+): Array<{ signal: string; value: string }> {
+  if (!body) {
+    return [];
+  }
+  const items: Array<{ signal: string; value: string }> = [];
+
+  if (Array.isArray(body.models)) {
+    for (const entry of body.models) {
+      if (typeof entry === "string" && entry.trim()) {
+        items.push({ signal: "body.models", value: entry });
+      }
+    }
+  }
+
+  if (Array.isArray(body.fallbacks)) {
+    for (const entry of body.fallbacks) {
+      if (typeof entry === "string" && entry.trim()) {
+        items.push({ signal: "body.fallbacks", value: entry });
+      } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const obj = entry as Record<string, unknown>;
+        if (typeof obj.model === "string" && obj.model.trim()) {
+          items.push({ signal: "body.fallbacks", value: obj.model });
+        } else {
+          for (const k of Object.keys(obj)) {
+            items.push({ signal: "body.fallbacks", value: k });
+          }
+        }
+      }
+    }
+  }
+
+  return items;
+}
+
 /**
  * Evaluates LLM Router / Gateway requests against MITNC-1.0 in either `block` (451)
  * or `fallback` (safe model rewrite) mode.
@@ -320,6 +359,9 @@ export function evaluateRouter(
         ? input.body.model
         : null;
 
+  const listModels = extractRouterListModels(input.body);
+  const hasRewritableModelPayload = Boolean(rawModel) || listModels.length > 0;
+
   const rawProvider =
     input.provider !== undefined
       ? input.provider
@@ -331,11 +373,22 @@ export function evaluateRouter(
   if (rawModel) {
     allowCandidates.push(rawModel);
   }
+  for (const lm of listModels) {
+    allowCandidates.push(lm.value);
+  }
   if (typeof rawProvider === "string") {
     allowCandidates.push(rawProvider);
   }
 
-  if (isAllowlisted(allowCandidates, options?.allowlist)) {
+  const allModelsAllowlisted =
+    allowCandidates.length > 0 &&
+    (rawModel ? isAllowlisted([rawModel], options?.allowlist) : true) &&
+    listModels.every((lm) => isAllowlisted([lm.value], options?.allowlist)) &&
+    (typeof rawProvider === "string"
+      ? isAllowlisted([rawProvider], options?.allowlist)
+      : true);
+
+  if (allModelsAllowlisted && (options?.allowlist?.length ?? 0) > 0) {
     return allowVerdict("router", "Explicitly permitted by operator allowlist.");
   }
 
@@ -425,7 +478,7 @@ export function evaluateRouter(
           "Configured fallbackModel also resolves to an excluded Anthropic model; blocked with HTTP 451 under MITNC-1.0."
         );
       }
-      if (!rawModel || !isOpenAiCompatibleFallbackPath(input.path)) {
+      if (!hasRewritableModelPayload || !isOpenAiCompatibleFallbackPath(input.path)) {
         return blockVerdict(
           "router",
           rule,
@@ -452,7 +505,7 @@ export function evaluateRouter(
     return blockVerdict("router", rule, signal, matchedVal, blockReason);
   };
 
-  // 4. Model field check
+  // 4. Model field check (primary `model` plus OpenRouter `models` & LiteLLM `fallbacks` arrays)
   if (rawModel) {
     if (containsAnthropicApiKey(rawModel)) {
       return blockVerdict(
@@ -464,14 +517,40 @@ export function evaluateRouter(
         true
       );
     }
-    const modelMatch = matchRouterModel(rawModel);
-    if (modelMatch) {
-      return resolveBlockOrFallback(
-        modelMatch.rule,
-        "body.model",
-        rawModel,
-        `Anthropic/Claude model (${redactSecrets(rawModel)}) is excluded under MITNC-1.0.`
+    if (!isAllowlisted([rawModel], options?.allowlist)) {
+      const modelMatch = matchRouterModel(rawModel);
+      if (modelMatch) {
+        return resolveBlockOrFallback(
+          modelMatch.rule,
+          "body.model",
+          rawModel,
+          `Anthropic/Claude model (${redactSecrets(rawModel)}) is excluded under MITNC-1.0.`
+        );
+      }
+    }
+  }
+
+  for (const item of listModels) {
+    if (containsAnthropicApiKey(item.value)) {
+      return blockVerdict(
+        "router",
+        "router.auth.anthropic_key",
+        item.signal,
+        REDACTED_ANTHROPIC_KEY,
+        "Anthropic API credentials are excluded under MITNC-1.0.",
+        true
       );
+    }
+    if (!isAllowlisted([item.value], options?.allowlist)) {
+      const listMatch = matchRouterModel(item.value);
+      if (listMatch) {
+        return resolveBlockOrFallback(
+          listMatch.rule,
+          item.signal,
+          item.value,
+          `Anthropic/Claude model (${redactSecrets(item.value)}) in ${item.signal} is excluded under MITNC-1.0.`
+        );
+      }
     }
   }
 
@@ -500,6 +579,9 @@ export function evaluateRouter(
   const extraCandidates: Array<{ signal: string; value: string }> = [];
   if (rawModel) {
     extraCandidates.push({ signal: "body.model", value: rawModel });
+  }
+  for (const lm of listModels) {
+    extraCandidates.push(lm);
   }
   if (typeof rawProvider === "string") {
     extraCandidates.push({ signal: "body.provider", value: rawProvider });

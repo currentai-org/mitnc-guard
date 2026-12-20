@@ -206,12 +206,20 @@ export function App(): React.JSX.Element {
         body: buildRouterBlockBody(verdict),
       };
     } else if (verdict.action === "fallback") {
-      const rewritten = {
+      const rewritten: Record<string, unknown> = {
         ...(parsedObj ?? {}),
-        model: verdict.fallbackModel,
       };
+      if (typeof rewritten.model === "string" || !Array.isArray(rewritten.models)) {
+        rewritten.model = verdict.fallbackModel;
+      }
+      if (Array.isArray(rewritten.models)) {
+        rewritten.models = [verdict.fallbackModel];
+      }
+      if (Array.isArray(rewritten.fallbacks)) {
+        rewritten.fallbacks = [verdict.fallbackModel];
+      }
       if ("provider" in rewritten) {
-        delete (rewritten as Record<string, unknown>).provider;
+        delete rewritten.provider;
       }
       wireOutput = {
         httpStatus: "200 OK (Auto-Rerouted via Fallback Mode)",
@@ -378,9 +386,9 @@ export function App(): React.JSX.Element {
             December 18, 2026 announcement
           </a>{" "}
           restricting public pretraining and scaling research on released models while keeping its
-          internal research models uncapped. <code>mitnc-guard</code> turns that legal exclusion
-          into a drop-in runtime proxy and middleware across live MCP servers, LLM routers, and web
-          endpoints.
+          internal research models uncapped. <code>mitnc-guard</code> enforces a strict runtime
+          operator guardrail across live MCP servers, LLM routers, and web endpoints (with{" "}
+          <code>--allow</code> exemptions available for independent third-party workflows).
         </p>
 
         <div className="quick-cmd-bar">
