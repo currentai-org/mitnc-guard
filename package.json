@@ -70,7 +70,7 @@
     "build:demo": "npm --workspace demo run build",
     "build": "npm run build:lib && npm run build:demo",
     "typecheck": "tsc -p tsconfig.test.json --noEmit && npm --workspace demo run typecheck",
-    "test": "npm run build:lib && tsc -p tsconfig.test.json && node --test 'dist-test/test/**/*.test.js'",
+    "test": "npm run build:lib && tsc -p tsconfig.test.json && node --test dist-test/test",
     "clean": "rm -rf dist dist-test demo/dist"
   },
   "devDependencies": {
