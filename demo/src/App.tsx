@@ -138,7 +138,7 @@ function verdictSummary(surface: Surface, name: string, sim: Simulation) {
       tone: "reroute",
       code: "200",
       title: `${name} is rerouted`,
-      text: `The guard swaps in ${verdict.fallbackModel} and forwards the request, so the app still gets an answer.`,
+      text: `The guard swaps in ${verdict.fallbackModel} and forwards the request, so the app gets its answer from that model instead.`,
     };
   }
   return { tone: "allow", code: "200", title: `${name} gets through`, text: OUTCOME_TEXT[surface].allow };
@@ -227,12 +227,15 @@ function CustomizeForm({ surface, draft, onChange }: {
       {surface !== "router" && text("userAgent", "User-Agent header")}
       {surface === "mcp" && text("origin", "Origin header", "Browsers send this. Anthropic hosts such as https://claude.ai are blocked.")}
       {surface === "http" && text("origin", "Referer header", "Only the host counts, so https://example.com/claude-review passes.")}
-      {surface === "http" && text("path", "Path")}
+      {surface === "http" && text("path", "Path", "Sites usually serve /robots.txt and other discovery files before the guard runs.")}
       {surface === "router" && text("target", "Upstream URL")}
       {surface === "router" && text("path", "Path")}
       {surface === "router" && text("apiKey", "x-api-key header", "Anthropic keys (sk-ant-…) are blocked and never echoed back.")}
       {surface !== "http" && (
-        <Field label={surface === "mcp" ? "JSON-RPC message" : "Request body (JSON)"}>
+        <Field
+          label={surface === "mcp" ? "JSON-RPC message" : "Request body (JSON)"}
+          hint={surface === "mcp" ? "With --require-initialize the guard also rejects any message sent before an allowed initialize." : undefined}
+        >
           {(id) => (
             <textarea
               id={id}
@@ -250,11 +253,14 @@ function CustomizeForm({ surface, draft, onChange }: {
 
 function WireView({ sim }: { sim: Simulation }) {
   const { status, headers, body, bodyLabel } = sim.wire;
-  const head = [`HTTP/1.1 ${status}`, ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`)].join("\n");
+  const lines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
+  const head = status ? [`HTTP/1.1 ${status}`, ...lines].join("\n") : lines.join("\n");
+  const headLabel = status ? "Response the guard sends" : "Headers the guard adds to the upstream response";
   const shown = typeof body === "string" ? body : JSON.stringify(body, null, 2);
   return (
     <div className="wire">
-      <pre className="code" tabIndex={0} aria-label="Response status and headers">{head}</pre>
+      <p className="wire-label">{headLabel}</p>
+      <pre className="code" tabIndex={0} aria-label={headLabel}>{head}</pre>
       <p className="wire-label">{bodyLabel}</p>
       <pre className="code" tabIndex={0} aria-label={bodyLabel}>{shown}</pre>
     </div>

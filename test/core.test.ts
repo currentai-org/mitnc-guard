@@ -412,8 +412,15 @@ describe("Core Policy Engine — HTTP / Crawler Surface & Security Utilities", (
       assert.equal(verdict.allowed, false);
       assert.equal(verdict.rule, "http.header.origin_host");
       assert.equal(verdict.matchedSignal, `header:${header}`);
+      assert.equal(verdict.matchedValue, new URL(value).hostname);
     });
   }
+
+  it("reports only the host of a blocked Referer, never its path or query", () => {
+    const verdict = evaluateHttp({ headers: { referer: "https://claude.ai/chat/private-id?token=abc" } });
+    assert.equal(verdict.matchedValue, "claude.ai");
+    assert.doesNotMatch(JSON.stringify(verdict), /private-id|token=abc/);
+  });
 
   it("ignores claude mentions in non-Anthropic Origin/Referer URLs", () => {
     for (const value of [
@@ -421,6 +428,9 @@ describe("Core Policy Engine — HTTP / Crawler Surface & Security Utilities", (
       "https://claude.example.org/",
       "https://notclaude.ai/",
       "https://example.com/?ref=claude.ai",
+      "/claude.ai/guide",
+      "claude.ai",
+      "null",
     ]) {
       const verdict = evaluateHttp({ headers: { "user-agent": browserUa, origin: value, referer: value } });
       assert.equal(verdict.allowed, true, value);

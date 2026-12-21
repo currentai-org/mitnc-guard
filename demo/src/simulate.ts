@@ -16,7 +16,8 @@ import { buildHttp451Headers } from "../../src/fetch/http.js";
 import type { RequestDraft, Surface } from "./presets.js";
 
 export interface WireResponse {
-  status: string;
+  /** Status line of a response the guard sends itself; null when the request is forwarded upstream. */
+  status: string | null;
   headers: Record<string, string>;
   body: unknown;
   /** Short label for what `body` holds. */
@@ -30,7 +31,6 @@ export interface Simulation {
   wire: WireResponse;
 }
 
-const OK = "200 OK";
 const BLOCKED = "451 Unavailable For Legal Reasons";
 
 function parseJson(text: string): { value: unknown; error: string | null } {
@@ -62,7 +62,7 @@ function simulateMcp(draft: RequestDraft): Simulation {
     verdict,
     error: null,
     wire: verdict.allowed
-      ? { status: OK, headers: buildGuardHeaders(verdict), body: message, bodyLabel: "Forwarded to your MCP server" }
+      ? { status: null, headers: buildGuardHeaders(verdict), body: message, bodyLabel: "Forwarded to your MCP server" }
       : {
           status: BLOCKED,
           headers: { ...buildGuardHeaders(verdict), "Cache-Control": "no-store" },
@@ -95,7 +95,7 @@ function simulateRouter(draft: RequestDraft): Simulation {
     };
   }
   const forwarded = verdict.action === "fallback" ? rewriteFallbackBody(body ?? {}, verdict.fallbackModel!, verdict, options) : body;
-  return { verdict, error: null, wire: { status: OK, headers: guardHeaders, body: forwarded, bodyLabel: "Forwarded to the provider" } };
+  return { verdict, error: null, wire: { status: null, headers: guardHeaders, body: forwarded, bodyLabel: "Forwarded to the provider" } };
 }
 
 function simulateHttp(draft: RequestDraft): Simulation {
@@ -108,10 +108,10 @@ function simulateHttp(draft: RequestDraft): Simulation {
     error: null,
     wire: verdict.allowed
       ? {
-          status: OK,
+          status: null,
           headers: { ...buildGuardHeaders(verdict), Link: `<${MITNC_LICENSE_URL}>; rel="license"` },
-          body: `Your page at ${draft.path || "/"}`,
-          bodyLabel: "Served normally",
+          body: `GET ${draft.path || "/"}`,
+          bodyLabel: "Forwarded to your site",
         }
       : {
           status: BLOCKED,
