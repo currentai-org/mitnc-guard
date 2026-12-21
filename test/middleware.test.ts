@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildSync } from "esbuild";
 import middleware from "../middleware.js";
+import { generateCloudflareWorkerSnippet } from "../src/http/snippets.js";
 
 const site = "https://mitnc-guard.example";
 const get = (path: string, ua: string, accept = "*/*") =>
@@ -37,5 +38,12 @@ test("site middleware passes other clients and discovery files through", async (
   assert.equal(allowed.headers.get("x-mitnc-guard"), "allowed");
   for (const path of ["/robots.txt", "/.well-known/tdmrep.json", "/llms.txt", "/agents.md"]) {
     assert.equal(await get(path, "ClaudeBot/1.0"), undefined, path);
+  }
+});
+
+test("the Worker snippet lets crawlers read the files init writes", () => {
+  const snippet = generateCloudflareWorkerSnippet();
+  for (const path of ["/robots.txt", "/.well-known/tdmrep.json", "/llms.txt", "/agents.md"]) {
+    assert.ok(snippet.includes(`"${path}"`), path);
   }
 });

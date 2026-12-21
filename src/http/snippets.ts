@@ -90,9 +90,12 @@ export function generateCloudflareWorkerSnippet(): string {
 const guard = createHttpFetchGuardrail({
   policyUrl: "${MITNC_LICENSE_URL}",
 });
+// Let every crawler read the policy files themselves.
+const discovery = new Set(["/robots.txt", "/.well-known/tdmrep.json", "/llms.txt", "/agents.md"]);
 
 export default {
   async fetch(request: Request): Promise<Response> {
+    if (discovery.has(new URL(request.url).pathname)) return fetch(request);
     return guard(request, () => fetch(request));
   },
 };

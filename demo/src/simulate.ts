@@ -6,14 +6,14 @@ import {
   evaluateHttp,
   evaluateMcp,
   evaluateRouter,
-  findDuplicatePolicyKeys,
   MITNC_LICENSE_URL,
   resolveOriginalModelHeader,
   rewriteFallbackBody,
   type GuardVerdict,
 } from "../../src/core/index.js";
 import { buildHttp451Headers } from "../../src/fetch/http.js";
-import { formatJsonRpcBlockPayload } from "../../src/mcp/jsonrpc.js";
+import { bodyError, parseBody, routerError, type BodyError } from "../../src/internal/web.js";
+import { buildJsonRpcParseError, formatJsonRpcBlockPayload } from "../../src/mcp/jsonrpc.js";
 import type { RequestDraft, Surface } from "./presets.js";
 
 export interface WireResponse {
@@ -34,26 +34,26 @@ export interface Simulation {
 
 const BLOCKED = "451 Unavailable For Legal Reasons";
 
-function parseJson(text: string): { value: unknown; error: string | null } {
-  if (!text.trim()) return { value: null, error: null };
+/** Parses a body exactly as the Fetch handlers do, so invalid input fails the same way. */
+function parse(text: string, mcp: boolean): { value: unknown; error: BodyError | null } {
   try {
-    return { value: JSON.parse(text), error: null };
+    return { value: parseBody(text, mcp), error: null };
   } catch (err) {
-    return { value: null, error: err instanceof Error ? err.message : "Invalid JSON" };
+    return { value: null, error: bodyError(err) };
   }
 }
 
-function invalid(error: string): Simulation {
+function invalid(error: BodyError, body: unknown): Simulation {
   return {
     verdict: null,
-    error,
-    wire: { status: "400 Bad Request", headers: {}, body: { error }, bodyLabel: "Response body" },
+    error: error.message,
+    wire: { status: `${error.status} Bad Request`, headers: {}, body, bodyLabel: "Error returned to the client" },
   };
 }
 
 function simulateMcp(draft: RequestDraft): Simulation {
-  const { value: message, error } = parseJson(draft.body);
-  if (error) return invalid(`The JSON-RPC message is not valid JSON: ${error}`);
+  const { value: message, error } = parse(draft.body, true);
+  if (error) return invalid(error, buildJsonRpcParseError(error.message));
   const headers: Record<string, string> = {};
   if (draft.userAgent.trim()) headers["user-agent"] = draft.userAgent.trim();
   if (draft.origin.trim()) headers.origin = draft.origin.trim();
@@ -73,14 +73,9 @@ function simulateMcp(draft: RequestDraft): Simulation {
 }
 
 function simulateRouter(draft: RequestDraft): Simulation {
-  const duplicates = findDuplicatePolicyKeys(draft.body);
-  if (duplicates.length > 0) return invalid(`Duplicate "${duplicates.join(", ")}" keys are rejected.`);
-  const { value, error } = parseJson(draft.body);
-  if (error) return invalid(`The request body is not valid JSON: ${error}`);
-  if (draft.body.trim() && (value === null || typeof value !== "object" || Array.isArray(value))) {
-    return invalid("The request body must be a JSON object.");
-  }
-  const body = value as Record<string, unknown> | null;
+  const { value, error } = parse(draft.body, false);
+  if (error) return invalid(error, routerError(error));
+  const body = value as Record<string, unknown>;
   const headers: Record<string, string> = {};
   if (draft.apiKey.trim()) headers["x-api-key"] = draft.apiKey.trim();
   const options = { mode: draft.mode, fallbackModel: draft.fallbackModel };
@@ -94,7 +89,7 @@ function simulateRouter(draft: RequestDraft): Simulation {
       wire: { status: BLOCKED, headers: guardHeaders, body: buildRouterBlockBody(verdict), bodyLabel: "Error returned to the caller" },
     };
   }
-  const forwarded = verdict.action === "fallback" ? rewriteFallbackBody(body ?? {}, verdict.fallbackModel!, verdict, options) : body;
+  const forwarded = verdict.action === "fallback" ? rewriteFallbackBody(body, verdict.fallbackModel!, verdict, options) : body;
   return { verdict, error: null, wire: { status: null, headers: guardHeaders, body: forwarded, bodyLabel: "Forwarded to the provider" } };
 }
 
