@@ -131,11 +131,13 @@ Generate ready-to-drop static files in your repository or site root:
 
 ```bash
 npx github:currentai-org/mitnc-guard init --dir ./public
+# Also write llms.txt and agents.md stating the policy for AI agents:
+npx github:currentai-org/mitnc-guard init --dir ./public --with-discovery
 # Or print snippets to stdout:
 npx github:currentai-org/mitnc-guard snippets
 ```
 
-Or enforce `HTTP 451` + `TDM-Reservation: 1` at the edge (Cloudflare Worker / Vercel Edge / Hono):
+Or enforce `HTTP 451` + `TDM-Reservation: 1` at the edge (Cloudflare Worker / Vercel Edge / Hono). The guard checks the `User-Agent`, Anthropic credentials and protocol headers, and `Origin` / `Referer` hosts on `claude.ai`, `claude.com` and `anthropic.com`:
 
 ```ts
 import { createHttpFetchGuardrail } from "mitnc-guard/http";

@@ -571,6 +571,22 @@ export function evaluateHttp(input: HttpEvalInput, options?: PolicyOptions): Gua
     );
   }
 
+  // Origin / Referer hostnames (e.g. https://claude.ai) match on host only, never on URL paths.
+  for (const headerName of ["origin", "referer"]) {
+    for (const value of headers.get(headerName) ?? []) {
+      if (isAllowlisted([value, extractHostname(value)], options?.allowlist)) continue;
+      if (matchAnthropicHost(value)) {
+        return blockVerdict(
+          "http",
+          "http.header.origin_host",
+          `header:${headerName}`,
+          value,
+          `Anthropic web origin (${redactSecrets(value)}) is excluded under MITNC-1.0.`
+        );
+      }
+    }
+  }
+
   for (const item of checked) {
     const match = matchHttpCrawler(item.value);
     if (match) {

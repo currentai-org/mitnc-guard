@@ -17,6 +17,8 @@ import {
   generateRobotsTxt,
   generateRouterProxySnippet,
   generateTdmRepJson,
+  generateLlmsTxt,
+  generateAgentsMd,
 } from "./http/snippets.js";
 import { startMcpHttpProxyServer } from "./mcp/http.js";
 import { startMcpStdioProxy } from "./mcp/stdio.js";
@@ -34,7 +36,7 @@ Commands:
   mcp-http   Run a Streamable HTTP MCP guardrail proxy returning HTTP 451
   proxy      Run an OpenAI/Anthropic-compatible LLM Router guardrail proxy (451 or fallback)
   snippets   Print ready-to-drop robots.txt, .well-known/tdmrep.json, MCP, and Worker snippets
-  init       Write robots.txt and .well-known/tdmrep.json into a project directory
+  init       Write robots.txt and .well-known/tdmrep.json (plus llms.txt, agents.md with --with-discovery)
   check      Evaluate policy (exit 0 allowed/rerouted, 2 blocked, 1 invalid usage)
 
 Run "mitnc-guard <command> --help" for command-specific flags.
@@ -105,7 +107,12 @@ Usage:
 const INIT_HELP = `mitnc-guard init — Write robots.txt and .well-known/tdmrep.json
 
 Usage:
-  mitnc-guard init [--dir <directory>] [--policy-url <url>] [--dry-run] [--force]
+  mitnc-guard init [--dir <directory>] [--policy-url <url>] [--with-discovery] [--dry-run] [--force]
+
+Options:
+  --with-discovery   Also write llms.txt and agents.md stating the policy for AI agents
+  --dry-run          Print the files instead of writing them
+  --force            Overwrite existing files
 `;
 
 const CHECK_HELP = `mitnc-guard check — Evaluate a signal against MITNC-1.0 policy
@@ -433,6 +440,7 @@ function runInitCommand(argv: string[]): number {
   let policyUrl: string | undefined;
   let dryRun = false;
   let force = false;
+  let withDiscovery = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -443,6 +451,8 @@ function runInitCommand(argv: string[]): number {
     } else if (arg === "--policy-url") {
       policyUrl = argv[++i];
       if (!policyUrl) throw new Error("--policy-url requires a URL.");
+    } else if (arg === "--with-discovery") {
+      withDiscovery = true;
     } else if (arg === "--dry-run") {
       dryRun = true;
     } else if (arg === "--force") {
@@ -453,19 +463,22 @@ function runInitCommand(argv: string[]): number {
   }
 
   const robotsPath = path.join(targetDir, "robots.txt");
-  const tdmDir = path.join(targetDir, ".well-known");
-  const tdmPath = path.join(tdmDir, "tdmrep.json");
-
   const robotsContent = generateRobotsTxt();
-  const tdmContent = generateTdmRepJson({ policyUrl });
+  const files = [{ path: path.join(targetDir, ".well-known", "tdmrep.json"), content: generateTdmRepJson({ policyUrl }) }];
+  if (withDiscovery) {
+    files.push(
+      { path: path.join(targetDir, "llms.txt"), content: generateLlmsTxt({ policyUrl }) },
+      { path: path.join(targetDir, "agents.md"), content: generateAgentsMd({ policyUrl }) }
+    );
+  }
 
   if (dryRun) {
     process.stdout.write(`[dry-run] Would write ${robotsPath}:\n${robotsContent}\n`);
-    process.stdout.write(`[dry-run] Would write ${tdmPath}:\n${tdmContent}`);
+    for (const file of files) process.stdout.write(`[dry-run] Would write ${file.path}:\n${file.content}\n`);
     return 0;
   }
 
-  fs.mkdirSync(tdmDir, { recursive: true });
+  fs.mkdirSync(path.join(targetDir, ".well-known"), { recursive: true });
 
   if (fs.existsSync(robotsPath) && !force) {
     const existing = fs.readFileSync(robotsPath, "utf8");
@@ -480,11 +493,13 @@ function runInitCommand(argv: string[]): number {
     process.stdout.write(`Wrote ${robotsPath}\n`);
   }
 
-  if (fs.existsSync(tdmPath) && !force) {
-    process.stdout.write(`Skipped ${tdmPath} (already exists; pass --force to overwrite).\n`);
-  } else {
-    fs.writeFileSync(tdmPath, tdmContent, "utf8");
-    process.stdout.write(`Wrote ${tdmPath}\n`);
+  for (const file of files) {
+    if (fs.existsSync(file.path) && !force) {
+      process.stdout.write(`Skipped ${file.path} (already exists; pass --force to overwrite).\n`);
+    } else {
+      fs.writeFileSync(file.path, file.content, "utf8");
+      process.stdout.write(`Wrote ${file.path}\n`);
+    }
   }
 
   return 0;

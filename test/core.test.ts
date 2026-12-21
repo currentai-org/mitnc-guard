@@ -400,6 +400,40 @@ describe("Core Policy Engine — HTTP / Crawler Surface & Security Utilities", (
     });
   }
 
+  const browserUa = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0 Safari/537.36";
+  for (const [header, value] of [
+    ["origin", "https://claude.ai"],
+    ["referer", "https://claude.ai/chat/abc"],
+    ["referer", "https://docs.anthropic.com/en/home"],
+    ["origin", "https://app.claude.com"],
+  ] as const) {
+    it(`blocks Anthropic ${header} host ${value}`, () => {
+      const verdict = evaluateHttp({ headers: { "user-agent": browserUa, [header]: value } });
+      assert.equal(verdict.allowed, false);
+      assert.equal(verdict.rule, "http.header.origin_host");
+      assert.equal(verdict.matchedSignal, `header:${header}`);
+    });
+  }
+
+  it("ignores claude mentions in non-Anthropic Origin/Referer URLs", () => {
+    for (const value of [
+      "https://example.com/blog/claude-review",
+      "https://claude.example.org/",
+      "https://notclaude.ai/",
+      "https://example.com/?ref=claude.ai",
+    ]) {
+      const verdict = evaluateHttp({ headers: { "user-agent": browserUa, origin: value, referer: value } });
+      assert.equal(verdict.allowed, true, value);
+    }
+  });
+
+  it("exempts allowlisted Origin/Referer hosts", () => {
+    const headers = { "user-agent": browserUa, referer: "https://claude.ai/chat/abc" };
+    assert.equal(evaluateHttp({ headers }, { allowlist: ["claude.ai"] }).allowed, true);
+    assert.equal(evaluateHttp({ headers }, { allowlist: ["https://claude.ai/*"] }).allowed, true);
+    assert.equal(evaluateHttp({ headers }, { allowlist: ["claude.com"] }).allowed, false);
+  });
+
   it("detects duplicate top-level JSON policy keys including unicode escapes, while ignoring nested schemas", () => {
     assert.deepEqual(
       findDuplicatePolicyKeys('{"model":"claude-opus-5-5","messages":[],"model":"gpt-5"}'),

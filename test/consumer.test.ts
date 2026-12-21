@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -40,4 +40,15 @@ test("a clean consumer can install the tarball, import every entry and run the C
   check(2, "--body", '{"model":"gpt-5"}', "--header", "Anthropic-Version: test");
   check(2, "--target", "https://api.anthropic.com");
   check(1, "--body", "{");
+  const init = (...flags: string[]) =>
+    execFileSync("./node_modules/.bin/mitnc-guard", ["init", ...flags], { cwd, encoding: "utf8" });
+  init("--dir", "plain");
+  assert.ok(existsSync(join(cwd, "plain/.well-known/tdmrep.json")));
+  assert.ok(!existsSync(join(cwd, "plain/llms.txt")));
+  init("--dir", "site", "--with-discovery", "--policy-url", "https://example.org/LICENSE");
+  assert.match(readFileSync(join(cwd, "site/llms.txt"), "utf8"), /^# .+\n\n> .*MITNC-1\.0/);
+  assert.match(readFileSync(join(cwd, "site/agents.md"), "utf8"), /https:\/\/example\.org\/LICENSE/);
+  writeFileSync(join(cwd, "site/llms.txt"), "mine");
+  assert.match(init("--dir", "site", "--with-discovery"), /Skipped .*llms\.txt/);
+  assert.equal(readFileSync(join(cwd, "site/llms.txt"), "utf8"), "mine");
 });
