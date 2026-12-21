@@ -1,6 +1,6 @@
-export type GuardAction = "allow" | "block" | "fallback";
+export type GuardAction = "allow" | "block" | "fallback" | "audit";
 export type GuardSurface = "mcp" | "router" | "http";
-export type RouterMode = "block" | "fallback";
+export type RouterMode = "block" | "fallback" | "audit";
 
 export interface GuardVerdict {
   allowed: boolean;
@@ -19,7 +19,8 @@ export interface GuardVerdict {
 export type HeaderValue = string | string[] | undefined;
 export type HeaderMap = Record<string, HeaderValue> | Iterable<[string, string]>;
 
-export interface PolicyOptions {
+export interface PolicyOptions<M extends RouterMode = "block" | "audit"> {
+  mode?: M;
   /**
    * Case-insensitive allowlist values or `*`-wildcard patterns (e.g. "claude-allow-test" or "internal-*")
    * that explicitly bypass block rules for operator testing or exemptions.
@@ -31,9 +32,10 @@ export interface PolicyOptions {
   extraBlockPatterns?: Array<string | RegExp>;
 }
 
-export interface RouterPolicyOptions extends PolicyOptions {
+export interface RouterPolicyOptions extends PolicyOptions<RouterMode> {
   /**
    * Enforcement action when an Anthropic/Claude target is detected.
+   * - "audit": report matches and forward unchanged.
    * - "block" (default): reject with HTTP 451 Unavailable For Legal Reasons.
    * - "fallback": rewrite `model` to `fallbackModel` when targeting an OpenAI-compatible router endpoint.
    */

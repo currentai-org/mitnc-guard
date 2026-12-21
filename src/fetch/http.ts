@@ -66,10 +66,7 @@ export function createHttpFetchGuardrail(
         headers: request.headers,
         path: urlObj.pathname,
       },
-      {
-        allowlist: options.allowlist,
-        extraBlockPatterns: options.extraBlockPatterns,
-      }
+      options
     );
 
     options.onDecision?.(verdict);

@@ -1,3 +1,4 @@
+import type { McpSessionStore } from "../mcp/sessions.js";
 import type { GuardVerdict, PolicyOptions, RouterPolicyOptions } from "../core/types.js";
 
 export interface McpHttpGuardOptions extends PolicyOptions {
@@ -16,6 +17,7 @@ export interface McpHttpGuardOptions extends PolicyOptions {
   maxTrackedSessions?: number;
   /** Session quarantine TTL in milliseconds (default: 1 hour). */
   sessionTtlMs?: number;
+  sessionStore?: McpSessionStore;
   /** Upstream request timeout in milliseconds when `target` is set (default: 120,000 ms). */
   upstreamTimeoutMs?: number;
   /** Optional decision telemetry callback. */

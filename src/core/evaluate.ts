@@ -1,3 +1,4 @@
+import { applyAudit } from "./audit.js";
 import { fallbackModels } from "./fallback.js";
 import {
   extractHostname,
@@ -72,7 +73,7 @@ function blockVerdict(
     code: "anthropic_excluded",
     rule,
     surface,
-    matchedSignal,
+    matchedSignal: redactSecrets(matchedSignal),
     matchedValue,
     license: MITNC_LICENSE_ID,
     reason,
@@ -193,6 +194,10 @@ function extractMcpClientInfos(input: McpEvalInput): ExtractedClientInfo[] {
  * Evaluates MCP JSON-RPC traffic (stdio or Streamable HTTP) against MITNC-1.0.
  */
 export function evaluateMcp(input: McpEvalInput, options?: PolicyOptions): GuardVerdict {
+  return applyAudit(decideMcp(input, options), options?.mode);
+}
+
+function decideMcp(input: McpEvalInput, options?: PolicyOptions): GuardVerdict {
   const headers = normalizeHeaders(input.headers);
   const clientInfos = extractMcpClientInfos(input);
 
@@ -336,6 +341,13 @@ function extractRouterListModels(
  * or `fallback` (safe model rewrite) mode.
  */
 export function evaluateRouter(
+  input: RouterEvalInput,
+  options?: RouterPolicyOptions
+): GuardVerdict {
+  return applyAudit(decideRouter(input, options), options?.mode);
+}
+
+function decideRouter(
   input: RouterEvalInput,
   options?: RouterPolicyOptions
 ): GuardVerdict {
@@ -542,6 +554,10 @@ export function evaluateRouter(
  * Evaluates HTTP / Web crawler traffic against MITNC-1.0.
  */
 export function evaluateHttp(input: HttpEvalInput, options?: PolicyOptions): GuardVerdict {
+  return applyAudit(decideHttp(input, options), options?.mode);
+}
+
+function decideHttp(input: HttpEvalInput, options?: PolicyOptions): GuardVerdict {
   const headers = normalizeHeaders(input.headers);
   const candidates: Array<{ signal: string; value: string }> = [];
 
@@ -688,8 +704,8 @@ export function buildGuardHeaders(
     "X-MITNC-License": MITNC_LICENSE_ID,
   };
 
-  if (verdict.action === "block") {
-    headers["X-MITNC-Guard"] = "blocked";
+  if (verdict.action === "block" || verdict.action === "audit") {
+    headers["X-MITNC-Guard"] = verdict.action === "audit" ? "would-block" : "blocked";
     if (verdict.rule) {
       headers["X-MITNC-Rule"] = sanitizeHeaderValue(verdict.rule);
     }

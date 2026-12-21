@@ -31,7 +31,7 @@ npx github:currentai-org/mitnc-guard check --model gpt-5 --json
 ```
 
 See [AGENTS.md](AGENTS.md) for copyable probes and [the integration skill](skills/mitnc-guard/SKILL.md) for a verification workflow.
-`check` exits 0 for allow or reroute, 2 for block, and 1 for invalid input.
+`check` exits 0 for allow, audit or reroute, 2 for block, and 1 for invalid input.
 
 For an SDK that accepts a custom Fetch implementation, pass `createGuardedFetch()` as its `fetch` option.
 For an in-process JSON route, pass your handler as `next`.
@@ -44,8 +44,75 @@ const POST = createRouterFetchHandler({ next: request => myHandler(request) });
 ```
 
 Mount on JSON routes only. POST, PUT and PATCH require uncompressed JSON. Keep file uploads on separate routes.
-Strict HTTP MCP sessions require server-issued IDs and an instance that retains session state between calls.
+Strict HTTP MCP sessions require server-issued IDs and retained session state between calls.
 These checks rely on observable signals. Clients can omit or spoof identifiers.
+
+## Audit before enforcing
+
+Add `--mode audit` to `proxy`, `mcp`, `mcp-http` or `check`. For Node and Fetch guards, pass
+`{ mode: "audit", onDecision: verdict => console.log(verdict) }`. Block remains the default.
+Audit sends the original request **including credentials** upstream. Use it only with a trusted target.
+Body validation, size limits and transport errors still apply.
+
+```sh
+npx mitnc-guard check --mode audit --model claude-opus-5-5 --json
+```
+
+A match returns `allowed: true`, `action: "audit"` and exit 0. The proxies log matches on stderr
+unless `--quiet` is set. The guard redacts Anthropic keys in diagnostics. HTTP responses keep
+the upstream status and carry `X-MITNC-Guard: would-block`, `X-MITNC-License: MITNC-1.0` and
+`X-MITNC-Rule`. For Python, see the [LiteLLM and ASGI integrations](python/README.md).
+
+### Shared HTTP MCP sessions
+
+By default, each guard keeps bounded LRU caches with a one-hour TTL. Across instances, pass the
+same backing store to `guardMcpHandler`, `startMcpHttpProxyServer` or `guardMcpFetchHandler`.
+The store methods can be synchronous or async. Keep keys opaque, expire writes in milliseconds
+and return `undefined` on a miss. Use a distinct prefix per service and policy mode. Strict
+initialization requires read-after-write consistency and a server-issued `Mcp-Session-Id`.
+
+```ts
+import { guardMcpFetchHandler, type McpSessionStore } from "mitnc-guard/fetch";
+
+// Use an already connected node-redis client.
+const prefix = "tools:production:block:";
+const sessionStore: McpSessionStore = {
+  async get(key) {
+    const raw = await redis.get(prefix + key);
+    return raw === null ? undefined : JSON.parse(raw);
+  },
+  async set(key, state, ttlMs) {
+    await redis.set(prefix + key, JSON.stringify(state), { PX: ttlMs });
+  },
+  async delete(key) { await redis.del(prefix + key); },
+};
+const handler = guardMcpFetchHandler(mcpHandler, { requireInitialize: true, sessionStore });
+```
+
+### Web servers and CI
+
+Run `npx mitnc-guard snippets --only nginx` inside your project and copy the output into an
+Nginx `location` block. For a Caddy site block, use `--only caddy`. Both snippets return 451
+with TDM reservation and license headers for the five crawler names in the generated robots file.
+
+Add these steps to a Linux job with Node 20+ and npm. Use a released tag or pin a reviewed commit.
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: currentai-org/mitnc-guard@v0.1.0
+    with:
+      check-web-files: "true"
+      web-root: public
+      allowlist: |
+        test/fixtures/*
+```
+
+The Action scans tracked text for Anthropic SDK or Claude model references, including comments.
+It reports paths and line numbers. License files, robots and TDM files are skipped. Set
+`exclude-docs: "false"` to include Markdown and docs directories, or `check-code: "false"` to
+disable scanning. The optional web check defaults to the repository root and requires all five
+crawler disallows and a reservation in `.well-known/tdmrep.json`.
 
 ## Integration recipes
 

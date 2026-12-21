@@ -1,0 +1,34 @@
+name: MITNC Guard
+description: Scan tracked files for excluded models and check crawler reservations
+inputs:
+  check-code:
+    description: Scan tracked text files for Anthropic SDK and model references
+    default: "true"
+  check-web-files:
+    description: Require robots.txt and .well-known/tdmrep.json
+    default: "false"
+  web-root:
+    description: Directory containing public web files
+    default: "."
+  exclude-docs:
+    description: Ignore docs directories and Markdown files
+    default: "true"
+  allowlist:
+    description: Newline-separated repository-relative path patterns (* matches any characters)
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        npm ci --ignore-scripts --workspaces=false --include=dev
+        npm run build:lib
+    - shell: bash
+      env:
+        CHECK_CODE: ${{ inputs.check-code }}
+        CHECK_WEB_FILES: ${{ inputs.check-web-files }}
+        WEB_ROOT: ${{ inputs.web-root }}
+        EXCLUDE_DOCS: ${{ inputs.exclude-docs }}
+        ALLOWLIST: ${{ inputs.allowlist }}
+      run: node "$GITHUB_ACTION_PATH/scripts/check.mjs"
