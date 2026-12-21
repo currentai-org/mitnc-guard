@@ -13,6 +13,7 @@ import {
   type GuardVerdict,
 } from "../../src/core/index.js";
 import { buildHttp451Headers } from "../../src/fetch/http.js";
+import { formatJsonRpcBlockPayload } from "../../src/mcp/jsonrpc.js";
 import type { RequestDraft, Surface } from "./presets.js";
 
 export interface WireResponse {
@@ -57,7 +58,6 @@ function simulateMcp(draft: RequestDraft): Simulation {
   if (draft.userAgent.trim()) headers["user-agent"] = draft.userAgent.trim();
   if (draft.origin.trim()) headers.origin = draft.origin.trim();
   const verdict = evaluateMcp({ message, headers });
-  const id = message && typeof message === "object" && "id" in message ? (message as { id: string | number }).id : null;
   return {
     verdict,
     error: null,
@@ -66,7 +66,7 @@ function simulateMcp(draft: RequestDraft): Simulation {
       : {
           status: BLOCKED,
           headers: { ...buildGuardHeaders(verdict), "Cache-Control": "no-store" },
-          body: buildMcpErrorResponse(id, verdict),
+          body: formatJsonRpcBlockPayload(message, verdict) ?? buildMcpErrorResponse(null, verdict),
           bodyLabel: "JSON-RPC error returned to the client",
         },
   };
@@ -77,7 +77,7 @@ function simulateRouter(draft: RequestDraft): Simulation {
   if (duplicates.length > 0) return invalid(`Duplicate "${duplicates.join(", ")}" keys are rejected.`);
   const { value, error } = parseJson(draft.body);
   if (error) return invalid(`The request body is not valid JSON: ${error}`);
-  if (value !== null && (typeof value !== "object" || Array.isArray(value))) {
+  if (draft.body.trim() && (value === null || typeof value !== "object" || Array.isArray(value))) {
     return invalid("The request body must be a JSON object.");
   }
   const body = value as Record<string, unknown> | null;

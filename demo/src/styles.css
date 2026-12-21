@@ -154,6 +154,10 @@ pre {
   background: #343943;
 }
 
+.command .copy:focus-visible {
+  outline-color: #fff;
+}
+
 /* Panels */
 .panel {
   background: var(--panel);

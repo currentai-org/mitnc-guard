@@ -138,7 +138,7 @@ function verdictSummary(surface: Surface, name: string, sim: Simulation) {
       tone: "reroute",
       code: "200",
       title: `${name} is rerouted`,
-      text: `The guard swaps in ${verdict.fallbackModel} and forwards the request, so the app gets its answer from that model instead.`,
+      text: `The guard rewrites the excluded Claude model to ${verdict.fallbackModel} and forwards the request.`,
     };
   }
   return { tone: "allow", code: "200", title: `${name} gets through`, text: OUTCOME_TEXT[surface].allow };
@@ -187,13 +187,21 @@ function VerdictCard({ surface, name, sim }: { surface: Surface; name: string; s
   );
 }
 
-function Field({ label, hint, children }: { label: string; hint?: string; children: (id: string) => React.ReactNode }) {
+function Field({ label, hint, children }: {
+  label: string;
+  hint?: string;
+  children: (props: { id: string; "aria-describedby"?: string }) => React.ReactNode;
+}) {
   const id = useId();
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>
-      {children(id)}
-      {hint && <p className="hint">{hint}</p>}
+      {children({ id, "aria-describedby": hint ? `${id}-hint` : undefined })}
+      {hint && (
+        <p className="hint" id={`${id}-hint`}>
+          {hint}
+        </p>
+      )}
     </div>
   );
 }
@@ -203,10 +211,17 @@ function CustomizeForm({ surface, draft, onChange }: {
   draft: RequestDraft;
   onChange: (patch: Partial<RequestDraft>) => void;
 }) {
-  const text = (key: keyof RequestDraft, label: string, hint?: string) => (
+  const text = (key: keyof RequestDraft, label: string, hint?: string, type = "text") => (
     <Field label={label} hint={hint}>
-      {(id) => (
-        <input id={id} value={draft[key]} spellCheck={false} onChange={(e) => onChange({ [key]: e.target.value })} />
+      {(props) => (
+        <input
+          {...props}
+          type={type}
+          autoComplete="off"
+          value={draft[key]}
+          spellCheck={false}
+          onChange={(e) => onChange({ [key]: e.target.value })}
+        />
       )}
     </Field>
   );
@@ -230,15 +245,16 @@ function CustomizeForm({ surface, draft, onChange }: {
       {surface === "http" && text("path", "Path", "Sites usually serve /robots.txt and other discovery files before the guard runs.")}
       {surface === "router" && text("target", "Upstream URL")}
       {surface === "router" && text("path", "Path")}
-      {surface === "router" && text("apiKey", "x-api-key header", "Anthropic keys (sk-ant-…) are blocked and never echoed back.")}
+      {surface === "router" &&
+        text("apiKey", "x-api-key header", "Uses a fake key. Anthropic keys (sk-ant-…) are blocked and never echoed back.", "password")}
       {surface !== "http" && (
         <Field
           label={surface === "mcp" ? "JSON-RPC message" : "Request body (JSON)"}
           hint={surface === "mcp" ? "With --require-initialize the guard also rejects any message sent before an allowed initialize." : undefined}
         >
-          {(id) => (
+          {(props) => (
             <textarea
-              id={id}
+              {...props}
               rows={9}
               value={draft.body}
               spellCheck={false}
