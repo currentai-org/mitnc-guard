@@ -33,10 +33,7 @@ export function createHttpGuardrail(
         headers: req.headers,
         path: effectiveUrl,
       },
-      {
-        allowlist: options.allowlist,
-        extraBlockPatterns: options.extraBlockPatterns,
-      }
+      options
     );
 
     options.onDecision?.(verdict);

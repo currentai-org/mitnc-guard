@@ -156,3 +156,28 @@ app.use(createRouterMiddleware({
 }));
 `;
 }
+
+const crawlerPattern = "(^|[^a-z0-9])(ClaudeBot|Claude-User|Claude-SearchBot|Claude-Web|anthropic-ai)($|[^a-z0-9])";
+
+export function generateNginxSnippet(): string {
+  return `# Inside a location block
+if ($http_user_agent ~* ${crawlerPattern}) {
+    add_header TDM-Reservation 1 always;
+    add_header TDM-Policy "${MITNC_LICENSE_URL}" always;
+    add_header Link '<${MITNC_LICENSE_URL}>; rel="license"' always;
+    return 451;
+}
+`;
+}
+
+export function generateCaddySnippet(): string {
+  return `# Inside a site block
+@mitnc header_regexp User-Agent (?i)${crawlerPattern}
+header @mitnc {
+    TDM-Reservation 1
+    TDM-Policy "${MITNC_LICENSE_URL}"
+    Link \`<${MITNC_LICENSE_URL}>; rel="license"\`
+}
+respond @mitnc 451
+`;
+}

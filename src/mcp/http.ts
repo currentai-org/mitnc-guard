@@ -6,7 +6,7 @@ import {
   buildMcpErrorResponse,
 } from "../core/evaluate.js";
 import { bodyError, resolveTargetUrl } from "../internal/web.js";
-import { createSessionGuard } from "./sessions.js";
+import { createSessionGuard, type CompleteMcpSession } from "./sessions.js";
 export { guardMcpFetchHandler } from "../fetch/mcp.js";
 import type { GuardVerdict } from "../core/types.js";
 import {
@@ -47,6 +47,77 @@ function sendNodeJsonRpcBlock(
   res.end(body);
 }
 
+function sendSessionStoreError(res: ServerResponse): void {
+  if (res.destroyed || res.writableEnded) return;
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({
+    jsonrpc: "2.0", id: null,
+    error: { code: -32603, message: "MCP session store unavailable." },
+  }));
+}
+
+/** Keep the session ID off the wire until other guard instances can read it. */
+function persistBeforeSending(res: ServerResponse, complete: CompleteMcpSession): void {
+  const { writeHead, write, end, flushHeaders } = res;
+  let started = false;
+  let pending: Promise<void> | undefined;
+  let drainScheduled = false;
+
+  function persist(): Promise<void> | undefined {
+    if (!started) {
+      started = true;
+      try {
+        const saved = complete(res.statusCode, res.getHeader("mcp-session-id"));
+        pending = saved?.then(() => { pending = undefined; });
+        void pending?.catch(() => res.destroy());
+      } catch {
+        res.destroy();
+      }
+    }
+    return pending;
+  }
+
+  function defer(send: () => void): boolean {
+    const saving = persist();
+    if (res.destroyed) return true;
+    if (!saving) return false;
+    void saving.then(() => {
+      if (!res.destroyed) send();
+    }).catch(() => res.destroy());
+    return true;
+  }
+
+  res.writeHead = function (...args: unknown[]) {
+    Reflect.apply(writeHead, this, args);
+    persist();
+    return this;
+  };
+  res.write = function (...args: unknown[]) {
+    if (defer(() => {
+      // A producer waiting for backpressure can continue once Node accepts the write.
+      if (Reflect.apply(write, this, args) && !drainScheduled) {
+        drainScheduled = true;
+        queueMicrotask(() => {
+          drainScheduled = false;
+          if (!this.writableEnded && !this.destroyed && !this.writableNeedDrain) this.emit("drain");
+        });
+      }
+    })) return false;
+    return Reflect.apply(write, this, args);
+  };
+  res.end = function (...args: unknown[]) {
+    if (!defer(() => Reflect.apply(end, this, args))) Reflect.apply(end, this, args);
+    return this;
+  };
+  res.flushHeaders = function () {
+    if (!defer(() => Reflect.apply(flushHeaders, this, []))) Reflect.apply(flushHeaders, this, []);
+  };
+}
+
 /**
  * Creates a Node `http` / Express / Connect middleware (or standalone reverse proxy when
  * `options.target` is set) enforcing MITNC-1.0 on Streamable HTTP and HTTP+SSE MCP servers.
@@ -85,7 +156,15 @@ export function createMcpHttpMiddleware(
       }
     }
 
-    const { verdict, remember } = inspect(req.headers, effectiveUrl, parsedMessage);
+    let decision: Awaited<ReturnType<typeof inspect>>;
+    try {
+      decision = await inspect(req.headers, effectiveUrl, parsedMessage, method);
+    } catch {
+      sendSessionStoreError(res);
+      return;
+    }
+    const { verdict, complete } = decision;
+    options.onDecision?.(verdict);
     if (!verdict.allowed) {
       sendNodeJsonRpcBlock(res, verdict, parsedMessage,
         verdict.code === "mcp_initialize_required" ? verdict.reason : undefined);
@@ -109,16 +188,7 @@ export function createMcpHttpMiddleware(
         annotatedReq.body = parsedMessage;
         annotatedReq._body = true;
       }
-      if (remember) {
-        // Guard headers above put Node in progressive header mode, so writeHead
-        // merges its explicit headers into getHeader before returning.
-        const writeHead = res.writeHead;
-        res.writeHead = function (...args: unknown[]) {
-          Reflect.apply(writeHead, this, args);
-          remember(this.statusCode, this.getHeader("mcp-session-id"));
-          return this;
-        };
-      }
+      if (complete) persistBeforeSending(res, complete);
       next();
       return;
     }
@@ -154,8 +224,12 @@ export function createMcpHttpMiddleware(
           timeout: upstreamTimeoutMs,
         },
         (upstreamRes) => {
-          remember?.(upstreamRes.statusCode, upstreamRes.headers["mcp-session-id"]);
           const filteredHeaders = filterUpstreamResponseHeaders(upstreamRes.headers);
+          if (complete) {
+            // Node retains writeHead headers for getHeader only in progressive header mode.
+            for (const [key, value] of Object.entries(guardHeaders)) res.setHeader(key, value);
+            persistBeforeSending(res, complete);
+          }
           res.writeHead(upstreamRes.statusCode ?? 200, {
             ...filteredHeaders,
             ...guardHeaders,

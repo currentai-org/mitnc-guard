@@ -9,6 +9,7 @@ import {
   formatJsonRpcBlockPayload,
   initialization,
 } from "./jsonrpc.js";
+import { applyAudit } from "../core/audit.js";
 
 export interface McpStdioProxyOptions extends PolicyOptions {
   /** Upstream executable to launch (e.g., "node", "npx", "python3"). */
@@ -70,6 +71,7 @@ export function startMcpStdioProxy(options: McpStdioProxyOptions): McpStdioProxy
   }
 
   let sessionInitialized = false;
+  let auditVerdict: GuardVerdict | null = null;
   let blockedVerdict: GuardVerdict | null = null;
   let closed = false;
 
@@ -119,51 +121,19 @@ export function startMcpStdioProxy(options: McpStdioProxyOptions): McpStdioProxy
       return;
     }
 
-    // 1. If session was already blocked on `initialize`, quarantine ALL subsequent traffic.
-    if (blockedVerdict) {
-      const errPayload = formatJsonRpcBlockPayload(parsed, blockedVerdict);
-      if (errPayload !== null) {
-        writeClientLine(errPayload);
-      }
-      return;
-    }
-
-    // 2. Evaluate current message against MITNC-1.0 MCP policy.
-    const verdict = evaluateMcp(
-      { message: parsed },
-      {
-        allowlist: options.allowlist,
-        extraBlockPatterns: options.extraBlockPatterns,
-      }
-    );
-
+    const policy: GuardVerdict = blockedVerdict ?? auditVerdict ?? evaluateMcp({ message: parsed }, options);
     const init = initialization(parsed);
+    const requiresInitialize = policy.action === "allow" && options.requireInitialize &&
+      (init === "invalid" || (init === "none" && !sessionInitialized));
+    const verdict = requiresInitialize ? applyAudit(buildUninitializedVerdict(), options.mode) : policy;
+    options.onDecision?.(verdict);
 
     if (!verdict.allowed) {
-      blockedVerdict = verdict;
-      options.onDecision?.(verdict);
-      const errPayload = formatJsonRpcBlockPayload(parsed, verdict);
-      if (errPayload !== null) {
-        writeClientLine(errPayload);
-      }
-      return;
-    }
-
-    if (init === "valid" || (init === "invalid" && !options.requireInitialize)) {
-      sessionInitialized = true;
-      options.onDecision?.(verdict);
-      forwardLineToUpstream(line);
-      return;
-    }
-
-    // 3. Enforce optional strict `--require-initialize` gate before any non-initialize traffic.
-    if (options.requireInitialize && (!sessionInitialized || init === "invalid")) {
-      const uninitVerdict = buildUninitializedVerdict();
-      options.onDecision?.(uninitVerdict);
+      if (!policy.allowed) blockedVerdict = verdict;
       const errPayload = formatJsonRpcBlockPayload(
         parsed,
-        uninitVerdict,
-        uninitVerdict.reason
+        verdict,
+        requiresInitialize ? verdict.reason : undefined
       );
       if (errPayload !== null) {
         writeClientLine(errPayload);
@@ -171,6 +141,8 @@ export function startMcpStdioProxy(options: McpStdioProxyOptions): McpStdioProxy
       return;
     }
 
+    if (policy.action === "audit") auditVerdict = policy;
+    if (init === "valid" && verdict.action === "allow") sessionInitialized = true;
     forwardLineToUpstream(line);
   };
 

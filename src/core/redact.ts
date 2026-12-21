@@ -1,6 +1,6 @@
 import type { HeaderMap, HeaderValue } from "./types.js";
 
-const ANTHROPIC_KEY_GLOBAL_RE = /\bsk-ant(?:-[A-Za-z0-9_-]*)?/gi;
+const ANTHROPIC_KEY_GLOBAL_RE = /sk-ant-[A-Za-z0-9_-]*|\bsk-ant\b/gi;
 const ANTHROPIC_KEY_DETECT_RE = /(?:^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]*/i;
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]+/g;
 const MAX_MATCHED_VALUE_LEN = 120;

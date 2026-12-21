@@ -8,13 +8,17 @@ import {
   evaluateMcp,
   evaluateRouter,
   matchRouterModel,
+  redactSecrets,
+  containsAnthropicApiKey,
 } from "./core/index.js";
-import type { RouterMode } from "./core/types.js";
+import type { PolicyOptions, RouterMode } from "./core/types.js";
 import {
   generateCloudflareWorkerSnippet,
   generateMcpHttpSnippet,
   generateMcpStdioSnippet,
   generateRobotsTxt,
+  generateNginxSnippet,
+  generateCaddySnippet,
   generateRouterProxySnippet,
   generateTdmRepJson,
   generateLlmsTxt,
@@ -48,6 +52,7 @@ Usage:
   mitnc-guard mcp [options] -- <upstream-command> [args...]
 
 Options:
+  --mode <block|audit>  Enforce or log only (default: block)
   --require-initialize   Reject any JSON-RPC traffic arriving before an initialize handshake
   --allow <pattern>      Allowlist a client identifier or *-wildcard (repeatable)
   --block <pattern>      Add an extra block token or *-wildcard (repeatable)
@@ -67,6 +72,7 @@ Options:
   --target <url>         Upstream MCP HTTP server URL (required)
   --port <port>          Listen port (default: 8788, use 0 for ephemeral)
   --host <host>          Bind address (default: 127.0.0.1)
+  --mode <block|audit>  Enforce or log only (default: block)
   --require-initialize   Require an allowed initialize handshake per Mcp-Session-Id
   --allow <pattern>      Allowlist a client identifier or *-wildcard (repeatable)
   --block <pattern>      Add an extra block token or *-wildcard (repeatable)
@@ -86,7 +92,7 @@ Options:
   --target <url>             Upstream OpenAI-compatible router or gateway URL (required)
   --port <port>              Listen port (default: 8787, use 0 for ephemeral)
   --host <host>              Bind address (default: 127.0.0.1)
-  --mode <block|fallback>    "block" (HTTP 451, default) or "fallback" (auto-reroute model)
+  --mode <block|fallback|audit>    Block (default), reroute or log only
   --fallback-model <model>   Replacement non-Anthropic model when --mode fallback is set
   --allow <pattern>          Allowlist a model/provider pattern (repeatable)
   --block <pattern>          Add an extra block pattern (repeatable)
@@ -101,7 +107,7 @@ Examples:
 const SNIPPETS_HELP = `mitnc-guard snippets — Print ready-to-drop MITNC-1.0 enforcement configs
 
 Usage:
-  mitnc-guard snippets [--only <robots|tdmrep|cloudflare|mcp|mcp-http|router|all>]
+  mitnc-guard snippets [--only <robots|tdmrep|nginx|caddy|cloudflare|mcp|mcp-http|router|all>]
 `;
 
 const INIT_HELP = `mitnc-guard init — Write robots.txt and .well-known/tdmrep.json
@@ -127,14 +133,14 @@ Options:
   --provider <provider>         LLM provider identifier (for --surface router)
   --path <path>                 HTTP path (e.g. /v1/chat/completions or /v1/messages)
   --ua <user-agent>             HTTP User-Agent string
-  --mode <block|fallback>       Router mode (default: block)
+  --mode <block|fallback|audit>  Audit allows matches (exit 0), fallback is router-only
   --fallback-model <model>      Fallback model when --mode fallback
   --header "K: V"               Request header (repeatable)
   --body '<json>'               Router object or MCP JSON-RPC message
   --target <url>                Router destination
   --json                        Emit compact JSON
 
-Exit codes: 0 allowed or rerouted, 2 blocked, 1 invalid usage
+Exit codes: 0 allowed, audited or rerouted, 2 blocked, 1 invalid usage
 `;
 
 function parsePort(raw: string | undefined, defaultPort: number): number {
@@ -158,6 +164,7 @@ async function runMcpCommand(argv: string[]): Promise<number> {
     return 0;
   }
 
+  let mode: "block" | "audit" = "block";
   let requireInitialize = false;
   let quiet = false;
   const allowlist: string[] = [];
@@ -167,6 +174,10 @@ async function runMcpCommand(argv: string[]): Promise<number> {
     const arg = flagArgs[i]!;
     if (arg === "--require-initialize") {
       requireInitialize = true;
+    } else if (arg === "--mode") {
+      const value = flagArgs[++i];
+      if (value !== "block" && value !== "audit") throw new Error("Expected --mode block or audit.");
+      mode = value;
     } else if (arg === "--quiet") {
       quiet = true;
     } else if (arg === "--allow") {
@@ -196,13 +207,14 @@ async function runMcpCommand(argv: string[]): Promise<number> {
   const handle = startMcpStdioProxy({
     command,
     args,
+    mode,
     requireInitialize,
     allowlist,
     extraBlockPatterns,
     onDecision: (verdict) => {
-      if (!quiet && !verdict.allowed) {
+      if (!quiet && verdict.action !== "allow") {
         process.stderr.write(
-          `[mitnc-guard:mcp] BLOCKED (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? "unknown"} value=${verdict.matchedValue ?? ""}\n`
+          `[mitnc-guard:mcp] ${verdict.action === "audit" ? "WOULD BLOCK" : "BLOCKED"} (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? "unknown"} value=${verdict.matchedValue ?? ""}\n`
         );
       }
     },
@@ -220,6 +232,7 @@ async function runMcpHttpCommand(argv: string[]): Promise<number> {
   let target: string | undefined;
   let port = 8788;
   let host = "127.0.0.1";
+  let mode: "block" | "audit" = "block";
   let requireInitialize = false;
   let quiet = false;
   const allowlist: string[] = [];
@@ -236,6 +249,10 @@ async function runMcpHttpCommand(argv: string[]): Promise<number> {
       host = argv[++i] ?? host;
     } else if (arg === "--require-initialize") {
       requireInitialize = true;
+    } else if (arg === "--mode") {
+      const value = argv[++i];
+      if (value !== "block" && value !== "audit") throw new Error("Expected --mode block or audit.");
+      mode = value;
     } else if (arg === "--quiet") {
       quiet = true;
     } else if (arg === "--allow") {
@@ -261,13 +278,14 @@ async function runMcpHttpCommand(argv: string[]): Promise<number> {
     target,
     port,
     host,
+    mode,
     requireInitialize,
     allowlist,
     extraBlockPatterns,
     onDecision: (verdict) => {
-      if (!quiet && !verdict.allowed) {
+      if (!quiet && verdict.action !== "allow") {
         process.stderr.write(
-          `[mitnc-guard:mcp-http] 451 BLOCKED (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? ""} value=${verdict.matchedValue ?? ""}\n`
+          `[mitnc-guard:mcp-http] ${verdict.action === "audit" ? "WOULD BLOCK" : "451 BLOCKED"} (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? ""} value=${verdict.matchedValue ?? ""}\n`
         );
       }
     },
@@ -313,8 +331,8 @@ async function runProxyCommand(argv: string[]): Promise<number> {
       host = argv[++i] ?? host;
     } else if (arg === "--mode") {
       const m = argv[++i];
-      if (m !== "block" && m !== "fallback") {
-        throw new Error(`Invalid --mode "${String(m)}". Expected "block" or "fallback".`);
+      if (m !== "block" && m !== "fallback" && m !== "audit") {
+        throw new Error(`Invalid --mode "${String(m)}". Expected "block", "audit" or "fallback".`);
       }
       mode = m;
     } else if (arg === "--fallback-model") {
@@ -344,9 +362,9 @@ async function runProxyCommand(argv: string[]): Promise<number> {
     if (!fallbackModel) {
       throw new Error('"--fallback-model <model>" is required when "--mode fallback" is set.');
     }
-    if (matchRouterModel(fallbackModel) !== null) {
+    if (matchRouterModel(fallbackModel) !== null || containsAnthropicApiKey(fallbackModel)) {
       throw new Error(
-        `Fallback model "${fallbackModel}" resolves to an excluded Anthropic/Claude model.`
+        `Fallback model "${redactSecrets(fallbackModel)}" resolves to an excluded Anthropic/Claude model.`
       );
     }
   }
@@ -361,9 +379,9 @@ async function runProxyCommand(argv: string[]): Promise<number> {
     extraBlockPatterns,
     onDecision: (verdict) => {
       if (quiet) return;
-      if (verdict.action === "block") {
+      if (verdict.action === "block" || verdict.action === "audit") {
         process.stderr.write(
-          `[mitnc-guard:proxy] 451 BLOCKED (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? ""} value=${verdict.matchedValue ?? ""}\n`
+          `[mitnc-guard:proxy] ${verdict.action === "audit" ? "WOULD BLOCK" : "451 BLOCKED"} (${verdict.rule ?? "policy"}) signal=${verdict.matchedSignal ?? ""} value=${verdict.matchedValue ?? ""}\n`
         );
       } else if (verdict.action === "fallback") {
         process.stderr.write(
@@ -374,7 +392,7 @@ async function runProxyCommand(argv: string[]): Promise<number> {
   });
 
   process.stdout.write(
-    `[mitnc-guard] LLM Router Guardrail (${mode}${fallbackModel ? ` -> ${fallbackModel}` : ""}) listening on ${running.url} -> ${new URL(target).origin}\n`
+    `[mitnc-guard] LLM Router Guardrail (${mode}${mode === "fallback" && fallbackModel ? ` -> ${redactSecrets(fallbackModel)}` : ""}) listening on ${running.url} -> ${new URL(target).origin}\n`
   );
 
   await new Promise<void>((resolve) => {
@@ -404,6 +422,8 @@ function runSnippetsCommand(argv: string[]): number {
   }
 
   const sections: Array<{ id: string; title: string; content: string }> = [
+    { id: "nginx", title: "Nginx location", content: generateNginxSnippet() },
+    { id: "caddy", title: "Caddyfile", content: generateCaddySnippet() },
     { id: "robots", title: "robots.txt", content: generateRobotsTxt() },
     { id: "tdmrep", title: ".well-known/tdmrep.json", content: generateTdmRepJson() },
     { id: "cloudflare", title: "Cloudflare Worker (worker.ts)", content: generateCloudflareWorkerSnippet() },
@@ -415,7 +435,7 @@ function runSnippetsCommand(argv: string[]): number {
   const selected = only === "all" ? sections : sections.filter((s) => s.id === only);
   if (selected.length === 0) {
     throw new Error(
-      `Unknown --only target "${only}". Valid options: robots, tdmrep, cloudflare, mcp, mcp-http, router, all.`
+      `Unknown --only target "${only}". Valid options: robots, tdmrep, nginx, caddy, cloudflare, mcp, mcp-http, router, all.`
     );
   }
 
@@ -525,7 +545,7 @@ function runCheckCommand(argv: string[]): number {
   }
   const { surface = "router", client, model, provider, path, ua, mode = "block", target } = flags;
   if (!["mcp", "router", "http"].includes(surface)) throw new Error("Invalid --surface.");
-  if (mode !== "block" && mode !== "fallback") throw new Error("Invalid --mode.");
+  if (mode !== "block" && mode !== "fallback" && mode !== "audit") throw new Error("Invalid --mode.");
   const fallbackModel = flags["fallback-model"];
   if (mode === "fallback" && !fallbackModel) throw new Error("Missing --fallback-model.");
   const headers = new Headers();
@@ -545,11 +565,13 @@ function runCheckCommand(argv: string[]): number {
     if (model || provider) throw new Error("Pass model and provider inside --body.");
   }
   const targetUrl = target ? new URL(target) : undefined;
+  if (surface !== "router" && mode === "fallback") throw new Error("Fallback requires router.");
+  const policy: PolicyOptions = { mode: mode === "audit" ? "audit" : "block" };
   const verdict =
     surface === "mcp"
-      ? evaluateMcp({ clientInfo: client ? { name: client } : null, message: body, headers })
+      ? evaluateMcp({ clientInfo: client ? { name: client } : null, message: body, headers }, policy)
       : surface === "http"
-        ? evaluateHttp({ headers, path })
+        ? evaluateHttp({ headers, path }, policy)
         : evaluateRouter(
             { model, provider, body: body as Record<string, unknown> | undefined,
               path: path ?? targetUrl?.pathname, targetUrl: targetUrl?.origin, headers },
@@ -606,6 +628,6 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   const msg = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`[mitnc-guard] Error: ${msg}\n`);
+  process.stderr.write(`[mitnc-guard] Error: ${redactSecrets(msg)}\n`);
   process.exitCode = 1;
 });
