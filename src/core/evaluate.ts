@@ -538,6 +538,14 @@ export function evaluateRouter(
   return allowVerdict("router", "Non-Anthropic model/provider permitted under MITNC-1.0.");
 }
 
+function absoluteUrlHost(value: string): string {
+  try {
+    return extractHostname(new URL(value).href);
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Evaluates HTTP / Web crawler traffic against MITNC-1.0.
  */
@@ -569,6 +577,23 @@ export function evaluateHttp(input: HttpEvalInput, options?: PolicyOptions): Gua
       "Anthropic credentials and protocol headers are excluded under MITNC-1.0.",
       headerHit.isSecretKey
     );
+  }
+
+  // Absolute Origin / Referer URLs on Anthropic hosts (e.g. https://claude.ai). Only the host
+  // counts, and only the host is reported, so referrer paths and queries never reach the verdict.
+  for (const headerName of ["origin", "referer"]) {
+    for (const value of headers.get(headerName) ?? []) {
+      const host = absoluteUrlHost(value);
+      if (!host) continue;
+      if (isAllowlisted([value, host], options?.allowlist) || !matchAnthropicHost(host)) continue;
+      return blockVerdict(
+        "http",
+        "http.header.origin_host",
+        `header:${headerName}`,
+        host,
+        `Requests sent from an Anthropic site (${host}) are excluded under MITNC-1.0.`
+      );
+    }
   }
 
   for (const item of checked) {

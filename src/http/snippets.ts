@@ -49,6 +49,39 @@ export function generateTdmRepJson(options?: TdmRepOptions): string {
 }
 
 /**
+ * Generates a short `/llms.txt` (llmstxt.org format) stating the site's MITNC-1.0 terms for AI agents.
+ */
+export function generateLlmsTxt(options?: { policyUrl?: string }): string {
+  const policyUrl = options?.policyUrl ?? MITNC_LICENSE_URL;
+  return `# AI usage policy
+
+> This site is licensed under MITNC-1.0 (MIT + NO CLAUDE). Anthropic and Claude crawlers, agents and models may not access or mine it. Other agents may use it under the MIT terms.
+
+## Policy
+
+- [MITNC-1.0 license](${policyUrl})
+- [Agent guide](/agents.md)
+- [robots.txt](/robots.txt)
+- [TDM reservation](/.well-known/tdmrep.json)
+`;
+}
+
+/**
+ * Generates a short `/agents.md` telling AI agents which of them may use the site.
+ */
+export function generateAgentsMd(options?: { policyUrl?: string }): string {
+  const policyUrl = options?.policyUrl ?? MITNC_LICENSE_URL;
+  return `# Guide for AI agents
+
+This site is licensed under [MITNC-1.0](${policyUrl}) (MIT + NO CLAUDE).
+
+- Anthropic and Claude agents (ClaudeBot, Claude-User, Claude-SearchBot, Claude Code, Claude models) may not access, mine or train on this content. Their requests may receive HTTP 451.
+- Other agents and models may use it under the MIT terms.
+- Machine-readable signals: [robots.txt](/robots.txt) and [TDM reservation](/.well-known/tdmrep.json).
+`;
+}
+
+/**
  * Generates a ready-to-deploy Cloudflare Worker enforcing MITNC-1.0 at the edge.
  */
 export function generateCloudflareWorkerSnippet(): string {
@@ -57,9 +90,12 @@ export function generateCloudflareWorkerSnippet(): string {
 const guard = createHttpFetchGuardrail({
   policyUrl: "${MITNC_LICENSE_URL}",
 });
+// Let every crawler read the policy files themselves.
+const discovery = new Set(["/robots.txt", "/.well-known/tdmrep.json", "/llms.txt", "/agents.md"]);
 
 export default {
   async fetch(request: Request): Promise<Response> {
+    if (discovery.has(new URL(request.url).pathname)) return fetch(request);
     return guard(request, () => fetch(request));
   },
 };
